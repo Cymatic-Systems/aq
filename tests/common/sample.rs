@@ -9,7 +9,7 @@ use arrow::array::{
     StringBuilder, StructArray, TimestampMillisecondArray,
 };
 use arrow::datatypes::{DataType, Field};
-use arrow::ipc::writer::{FileWriter, StreamWriter};
+use arrow::ipc::writer::{FileWriter, IpcWriteOptions, StreamWriter};
 
 /// A small "people" table exercising nulls, lists, structs and temporals.
 pub fn people() -> RecordBatch {
@@ -104,7 +104,13 @@ pub fn people() -> RecordBatch {
 
 /// Write `batch` in the IPC file format, split into batches of `chunk` rows.
 pub fn write_file(path: &Path, batch: &RecordBatch, chunk: usize) {
-    let mut w = FileWriter::try_new(File::create(path).unwrap(), &batch.schema()).unwrap();
+    write_file_with(path, batch, chunk, IpcWriteOptions::default());
+}
+
+/// Like [`write_file`], with explicit writer options (e.g. compression).
+pub fn write_file_with(path: &Path, batch: &RecordBatch, chunk: usize, opts: IpcWriteOptions) {
+    let file = File::create(path).unwrap();
+    let mut w = FileWriter::try_new_with_options(file, &batch.schema(), opts).unwrap();
     for start in (0..batch.num_rows()).step_by(chunk) {
         let len = chunk.min(batch.num_rows() - start);
         w.write(&batch.slice(start, len)).unwrap();
@@ -114,7 +120,13 @@ pub fn write_file(path: &Path, batch: &RecordBatch, chunk: usize) {
 
 /// Write `batch` in the IPC stream format, split into batches of `chunk` rows.
 pub fn write_stream(path: &Path, batch: &RecordBatch, chunk: usize) {
-    let mut w = StreamWriter::try_new(File::create(path).unwrap(), &batch.schema()).unwrap();
+    write_stream_with(path, batch, chunk, IpcWriteOptions::default());
+}
+
+/// Like [`write_stream`], with explicit writer options (e.g. compression).
+pub fn write_stream_with(path: &Path, batch: &RecordBatch, chunk: usize, opts: IpcWriteOptions) {
+    let file = File::create(path).unwrap();
+    let mut w = StreamWriter::try_new_with_options(file, &batch.schema(), opts).unwrap();
     for start in (0..batch.num_rows()).step_by(chunk) {
         let len = chunk.min(batch.num_rows() - start);
         w.write(&batch.slice(start, len)).unwrap();
