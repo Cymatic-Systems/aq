@@ -1,0 +1,103 @@
+# aq
+
+`aq` is like `jq`, but for [Apache Arrow IPC](https://arrow.apache.org/docs/python/ipc.html) data. It reads files in both the IPC **file** format (`.arrow`, Feather v2) and the IPC **stream** format (`.arrows`). It runs a jq-flavoured filter over the rows and prints the result as JSON or as a table.
+
+Filters run **column by column** using Arrow compute kernels. Rows are never converted to JSON objects until output.
+
+```sh
+aq . data.arrow                                   # every row as JSON
+aq -t 'select(.age > 30) | {name, age} | sort_by(.age; desc) | head(10)' people.arrow
+aq -r '.name | ascii_upcase' people.arrows        # raw strings, one per line
+aq 'group_by(.country) | {country, n: count, avg_age: mean(.age)}' people.arrow
+cat people.arrows | aq length                     # read from stdin
+aq --schema people.arrow                          # column names / types
+```
+
+To create sample data to play with:
+
+```sh
+cargo run --example make_sample -- /tmp/aq-demo
+```
+
+## Usage
+
+```
+aq [OPTIONS] [FILTER] [FILE...]
+```
+
+| Option | Meaning |
+|---|---|
+| `-c`, `--compact` | one JSON value per line |
+| `-r`, `--raw-output` | print strings without quotes |
+| `-t`, `--table` | pretty ASCII table |
+| `-s`, `--slurp` | print all results as one JSON array |
+| `--schema` | same as the `schema` filter |
+
+- The filter defaults to `.`. If the only argument names an existing file, `aq` treats it as the input (`aq data.arrow` is the same as `aq . data.arrow`).
+- With no files, or with `-`, `aq` reads stdin. The format (file or stream) is detected automatically.
+- If you pass several files, `aq` joins them into one table. They must all have the same schema.
+- Exit codes: `2` for usage errors, `3` for filter syntax errors, `5` for runtime and I/O errors.
+
+## Data model
+
+The input is a **table**, which behaves like jq's array of row objects. `aq` applies row-wise expressions to every row, as if they were wrapped in `.[] | ...`:
+
+| Input | Filter | Result |
+|---|---|---|
+| table | `.name` | a column: one value per row |
+| table | `{name, age}` | a new table |
+| table | `select(.x > 1)`, `sort_by(.x)`, `head(5)` ... | a table |
+| table | `length`, `count`, `sum(.x)` | a single value |
+| table | `group_by(.k)` | groups (jq's array of arrays) |
+
+## Language reference
+
+**Paths:** `.`, `.col`, `."col with spaces"`, `.["col"]`, `.a.b` (struct fields), `.tags[0]` / `.tags[-1]` (list elements), `.[n]` (the nth row), `.[a:b]` (a slice of rows), `.[]` (on a table: the rows; on a list column: the flattened elements).
+
+**Literals and operators:** numbers, `"strings"`, `true`, `false`, `null`; `+ - * / %` (`+` also joins strings, and `/` always returns a float, as in jq); `== != < <= > >=`; `and`, `or`, `not`; `a // b` (alternative); `if c then a elif d then b else e end`; `|`; parentheses.
+
+**Table operations:**
+
+| | |
+|---|---|
+| `select(cond)` | keep rows where `cond` is truthy |
+| `map(f)` | apply `f` to each row; aggregates inside are *broadcast* to every row |
+| `sort_by(.a, .b)`, `sort_by(.a; desc)`, `sort` | stable sort, nulls first |
+| `group_by(.k, ...)` | group rows, ordered by key |
+| `unique_by(.k)`, `unique` | first row for each distinct key |
+| `head(n)`, `limit(n)`, `limit(n; f)`, `tail(n)` | first or last `n` rows |
+| `first`, `last`, `first(f)`, `last(f)`, `reverse` | |
+| `length` | number of rows |
+| `keys` (sorted), `keys_unsorted`, `columns` (schema order) | column names, as a JSON array |
+| `schema` | a table of `name`, `type`, `nullable` |
+
+**Aggregates:** `count`, `count(f)` (non-null values), `sum(f)`, `min(f)`, `max(f)`, `mean(f)` / `avg(f)`, `count_distinct(f)`. On a column, the argument can be left out: `.age | max`.
+
+- An expression that contains an aggregate is evaluated **once**: `{n: count, total: sum(.x)}` returns a single row. Any plain paths in it take the value from the first row.
+- Inside `select` and `sort_by`, and with `map`, aggregates are broadcast to every row instead: `select(.score > mean(.score))`.
+
+**After `group_by`:**
+
+- `{k, n: count, avg: mean(.v)}` or `map(f)` produces one result per group.
+- `length` is the number of groups.
+- `select(f)` filters groups.
+- `head`, `first`, `.[n]` and similar pick groups.
+
+The jq idiom `group_by(.k) | map({k: .[0].k, n: length})` also works.
+
+**Value functions:** `length` (characters in a string, elements in a list), `ascii_downcase`, `ascii_upcase`, `trim`, `ltrim`, `rtrim`, `ltrimstr(s)`, `rtrimstr(s)`, `startswith(s)`, `endswith(s)`, `contains(s)`, `test(re; flags)`, `sub(re; repl; flags)`, `gsub(re; repl)`, `split(sep)`, `join(sep)`, `tostring`, `tonumber`, `floor`, `ceil`, `round`, `abs`, `sqrt`, `type`, `not`.
+
+## Semantics
+
+- **Nulls:** comparisons follow jq. `null == null` is true, and `null` sorts before every other value, so `select(.age < 30)` *includes* rows where `age` is null. Write `select(.age != null and .age < 30)` to exclude them. Arithmetic on null gives null, and `select` treats null as false.
+- **Types:** integers are widened to `Int64`, and mixed integer/float arithmetic produces `Float64`. A string compared with a date or timestamp column is parsed as that type: `select(.joined >= "2024-01-01")`. Dictionary columns are decoded automatically.
+- **Missing columns are errors**, not `null` as in jq. This catches typos.
+- **JSON output:** dates and timestamps are printed as ISO 8601 strings, decimals as numbers, maps as objects (when the keys are strings), and binary data as hex.
+
+## Not supported yet
+
+- Streaming or lazy evaluation: the whole input is loaded into memory.
+- Arrow IPC or CSV output.
+- Comma (multiple outputs) and array construction `[...]`.
+- Variables, `reduce`, and user-defined functions.
+- Colored output.
