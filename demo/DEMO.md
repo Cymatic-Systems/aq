@@ -46,10 +46,11 @@ One terminal:
 cd ~/aq/demo/data && source ../env.sh
 ```
 
-**Start small: the zone lookup table.** With only a file name, `aq` prints every row as JSON.
+**Start small: the zone lookup table.** With only a file name, `aq` prints every row as JSON,
+coloured as jq does on a terminal. `-C` keeps the colour through the pipe to `head`.
 
 ```sh
-aq zones.arrow | head -12
+aq -C zones.arrow | head -12
 aq -t 'select(.Zone | contains("Airport"))' zones.arrow
 aq -t 'group_by(.Borough) | {Borough, zones: count} | sort_by(.zones; desc)' zones.arrow
 ```
@@ -60,6 +61,7 @@ aq -t 'group_by(.Borough) | {Borough, zones: count} | sort_by(.zones; desc)' zon
 ls -lh trips*.arrow*
 aq --schema -t trips.arrow
 aq length trips.arrow                       # 2964624
+aq 'first | has("Airport_fee")' trips.arrow  # true
 ```
 
 **Real questions.**
@@ -88,6 +90,28 @@ aq -t 'select(.pickup_zone == "JFK Airport" and .dropoff_borough == "Manhattan")
 
 Expected: `70.0` with 69,864 trips, then `-70.0` (677 refunds).
 
+**Time of day.** Date functions work on timestamp columns: `hour`, `weekday`, `strftime`.
+
+```sh
+# Rush hour
+aq -t 'group_by(.pickup_at | hour) | {hour: (.pickup_at | hour), trips: count} | sort_by(.trips; desc) | head(5)' trips.arrow
+
+# Busiest day of the week
+aq -t 'group_by(.pickup_at | weekday) | {day: (.pickup_at | strftime("%A")), trips: count}' trips.arrow
+```
+
+Expected: 18:00 is the busiest hour (212,788 trips), then 17:00 and 16:00. Wednesday is the
+busiest day (495,032) and Sunday the quietest (339,312). About 2 s each.
+
+**Record tips.** `max_by` picks the row with the largest value, here once per borough.
+
+```sh
+aq -t 'group_by(.pickup_borough) | map(max_by(.tip_amount) | {pickup_borough, tip_amount, pickup_zone, dropoff_zone})' trips.arrow
+```
+
+Expected: Manhattan's biggest tip is $303 (Yorkville West to Gramercy). Queens' is $422.70, from
+LaGuardia.
+
 **Real data is dirty.**
 
 ```sh
@@ -99,7 +123,17 @@ aq -t 'select(.trip_distance > 1000) | {pickup_zone, dropoff_zone, trip_distance
 
 aq 'select(.total_amount < 0) | length' trips.arrow          # 35504 refunds/voids
 aq 'select(.passenger_count == null) | length' trips.arrow   # 140162
+
+# The most expensive ride, as a sentence
+aq -r 'max_by(.total_amount) | "\(.pickup_zone) -> \(.dropoff_zone): \(.trip_distance) miles, $\(.total_amount), \(.pickup_at | strftime("%a %d %b %H:%M"))"' trips.arrow
+
+# Sanity checks in one line, then the culprits
+aq -c '{ends_before_start: any(.dropoff_at < .pickup_at), all_fares_ok: all(.fare_amount >= 0), all_have_zone: all(.pickup_zone != null)}' trips.arrow
+aq 'select(.dropoff_at < .pickup_at) | length' trips.arrow   # 56
 ```
+
+Expected: `N/A -> N/A: 0.0 miles, $5000.0, Sat 20 Jan 11:19`, then
+`{"ends_before_start":true,"all_fares_ok":false,"all_have_zone":true}`.
 
 **Same data, three writers.** Run the same query on each file:
 
@@ -110,6 +144,23 @@ done
 ```
 
 All three print `{"trips":145240,"avg_tip":8.86350240980447}`.
+
+**Hand it on.** Results can leave as CSV for a spreadsheet, or as Arrow for the next tool.
+
+```sh
+aq --csv 'group_by(.pickup_zone) | {pickup_zone, trips: count, avg_fare: (mean(.fare_amount) * 100 | round) / 100} | sort_by(.trips; desc)' trips.arrow > zones.csv
+head -4 zones.csv
+
+aq --arrow 'select(.pickup_zone == "JFK Airport")' trips.arrow > jfk.arrows
+ls -lh jfk.arrows
+time aq length jfk.arrows                   # 145240
+
+aq --arrow 'select(.pickup_zone == "JFK Airport")' trips.arrow | aq -t '{trips: count, avg_total: (mean(.total_amount) * 100 | round) / 100, avg_miles: (mean(.trip_distance) * 10 | round) / 10}'
+```
+
+Expected: `zones.csv` has 260 lines, starting `JFK Airport,145240,59.4`. `jfk.arrows` is 23 MB and
+keeps the column types (the zones are still dictionary-encoded), so reading it takes about
+0.06 s. The pipe prints 145,240 trips, $76.58 on average, 15.5 miles.
 
 **Streams on stdin.** The stream format is what pipes, sockets and Arrow Flight carry, so aq
 reads it from stdin like any Unix filter:
@@ -135,13 +186,17 @@ cat trips.arrows | aq length                # 2964624
   IPC stream format as the `.arrows` file, so a client that writes the record batches it
   receives to stdout (a few lines of pyarrow) pipes straight into aq. aq has no network client
   of its own.
+- **Can I get results back out?** `--csv` and `--tsv` for spreadsheets and other tools, and
+  `--arrow` for an Arrow IPC stream that pyarrow, Polars or another aq can read, with the column
+  types kept.
 - **Does it handle dictionaries, nested data and timestamps?** Yes. Dictionary columns are
   decoded automatically. `.a.b` reaches into structs and `.tags[0]` into lists. Temporal types
-  print as ISO 8601 and compare with strings.
+  print as ISO 8601, compare with strings, and have `hour`, `weekday`, `strftime` and so on.
 
 ## 3. Afterwards
 
 ```sh
+rm -f ~/aq/demo/data/{zones.csv,jfk.arrows}   # what the demo wrote (also between rehearsals)
 # optional: everything the demo downloaded or built
 docker rmi aq-demo-py; rm -rf ~/aq/demo/data
 ```
