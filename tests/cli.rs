@@ -295,3 +295,49 @@ fn color_flags() {
         "Alice\n"
     );
 }
+
+#[test]
+fn csv_and_tsv_output() {
+    let f = fixture();
+    let q = "select(.id == 1 or .id == 3) | {id, name, score, tags, address, last_login}";
+    assert_eq!(
+        stdout_of(&["--csv", q], &f.file),
+        concat!(
+            "id,name,score,tags,address,last_login\n",
+            r#"1,Alice,88.5,"[""admin"",""dev""]","{""city"":""Dublin"",""zip"":""D02""}",2024-05-29T16:26:40Z"#,
+            "\n",
+            r#"3,Carol,,[],"{""city"":""Cork"",""zip"":null}","#,
+            "\n"
+        )
+    );
+    assert_eq!(
+        stdout_of(&["--tsv", q], &f.file),
+        concat!(
+            "id\tname\tscore\ttags\taddress\tlast_login\n",
+            "1\tAlice\t88.5\t[\"admin\",\"dev\"]\t{\"city\":\"Dublin\",\"zip\":\"D02\"}\t2024-05-29T16:26:40Z\n",
+            "3\tCarol\t\t[]\t{\"city\":\"Cork\",\"zip\":null}\t\n"
+        )
+    );
+    // a column gets its label as the header; quoting and escaping
+    assert_eq!(
+        stdout_of(&["--csv", r#".name | head(1) | "a,\"\(.)\"\nb""#], &f.file),
+        "value\n\"a,\"\"Alice\"\"\nb\"\n"
+    );
+    assert_eq!(
+        stdout_of(&["--tsv", r#".name | head(1) | "a\t\(.)\\b\nc""#], &f.file),
+        "value\na\\tAlice\\\\b\\nc\n"
+    );
+    // after group_by, an object per group works; the groups themselves don't
+    assert_eq!(
+        stdout_of(
+            &["--csv", "group_by(.country) | {country, n: count}"],
+            &f.file
+        ),
+        "country,n\nFR,1\nIE,3\nUS,2\n"
+    );
+    aq().args(["--csv", "group_by(.country)"])
+        .arg(&f.file)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("CSV/TSV output needs a table"));
+}

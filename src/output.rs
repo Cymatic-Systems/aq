@@ -23,6 +23,10 @@ pub enum Format {
     Json,
     /// Pretty ASCII table.
     Table,
+    /// Comma-separated values with a header row.
+    Csv,
+    /// Tab-separated values with a header row (escaped as jq's `@tsv`).
+    Tsv,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -42,8 +46,10 @@ pub struct OutputOptions {
 const CHUNK: usize = 8192;
 
 pub fn write_value(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result<()> {
-    if opts.format == Format::Table {
-        return write_table(v, opts, w);
+    match opts.format {
+        Format::Table => return write_table(v, opts, w),
+        Format::Csv | Format::Tsv => return write_delimited(v, opts.format == Format::Tsv, w),
+        Format::Json => {}
     }
     match v {
         Value::Table(rows) | Value::Column { array: rows, .. } => {
@@ -99,6 +105,94 @@ fn write_json(j: &J, opts: OutputOptions, w: &mut impl Write) -> Result<()> {
     }
     w.write_all(b"\n")?;
     Ok(())
+}
+
+/// CSV or TSV: a header row of column names, then one line per row. Values
+/// are rendered as in JSON output (null is empty, nested values are JSON).
+fn write_delimited(v: &Value, tsv: bool, w: &mut impl Write) -> Result<()> {
+    let line = |w: &mut dyn Write, fields: &mut dyn Iterator<Item = String>| -> Result<()> {
+        let sep = if tsv { "\t" } else { "," };
+        let mut first = true;
+        for f in fields {
+            if !first {
+                w.write_all(sep.as_bytes())?;
+            }
+            first = false;
+            w.write_all(escape_field(&f, tsv).as_bytes())?;
+        }
+        w.write_all(b"\n")?;
+        Ok(())
+    };
+    match v {
+        Value::Table(rows) => {
+            let st = rows.as_struct();
+            line(w, &mut st.fields().iter().map(|f| f.name().clone()))?;
+            for start in (0..rows.len()).step_by(CHUNK) {
+                let len = CHUNK.min(rows.len() - start);
+                let cols = st
+                    .columns()
+                    .iter()
+                    .map(|c| to_json(&c.slice(start, len)))
+                    .collect::<Result<Vec<_>>>()?;
+                for i in 0..len {
+                    line(w, &mut cols.iter().map(|c| field_text(&c[i])))?;
+                }
+            }
+        }
+        Value::Column { array, name } => {
+            line(w, &mut std::iter::once(name.clone()))?;
+            for start in (0..array.len()).step_by(CHUNK) {
+                let len = CHUNK.min(array.len() - start);
+                for j in to_json(&array.slice(start, len))? {
+                    line(w, &mut std::iter::once(field_text(&j)))?;
+                }
+            }
+        }
+        // `keys`, a literal, ...: an object is a header and a row, an array
+        // one row, anything else one field.
+        Value::Json(J::Object(m)) => {
+            line(w, &mut m.keys().cloned())?;
+            line(w, &mut m.values().map(field_text))?;
+        }
+        Value::Json(J::Array(a)) => line(w, &mut a.iter().map(field_text))?,
+        Value::Json(j) => line(w, &mut std::iter::once(field_text(j)))?,
+        Value::Grouped { .. } => anyhow::bail!(
+            "CSV/TSV output needs a table: after group_by, use an object like {{k, n: count}} or map(...)"
+        ),
+    }
+    Ok(())
+}
+
+fn field_text(j: &J) -> String {
+    match j {
+        J::Null => String::new(),
+        J::String(s) => s.clone(),
+        j => j.to_string(),
+    }
+}
+
+/// CSV: quote fields containing the separator, quotes or line breaks
+/// (RFC 4180). TSV: backslash-escape tabs, line breaks and backslashes, as
+/// jq's `@tsv` does.
+fn escape_field(f: &str, tsv: bool) -> std::borrow::Cow<'_, str> {
+    if tsv {
+        if f.contains(['\\', '\t', '\n', '\r']) {
+            let mut out = String::with_capacity(f.len() + 2);
+            for c in f.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\t' => out.push_str("\\t"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    c => out.push(c),
+                }
+            }
+            return out.into();
+        }
+    } else if f.contains([',', '"', '\n', '\r']) {
+        return format!("\"{}\"", f.replace('"', "\"\"")).into();
+    }
+    f.into()
 }
 
 fn write_table(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result<()> {

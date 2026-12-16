@@ -55,6 +55,14 @@ struct Cli {
     #[arg(short, long)]
     slurp: bool,
 
+    /// Write the result as CSV, with a header row
+    #[arg(long, conflicts_with_all = ["table", "compact", "slurp", "raw_output", "tsv"])]
+    csv: bool,
+
+    /// Write the result as TSV, with a header row
+    #[arg(long, conflicts_with_all = ["table", "compact", "slurp", "raw_output"])]
+    tsv: bool,
+
     /// Colour JSON output (the default when stdout is a terminal and NO_COLOR is unset)
     #[arg(short = 'C', long, overrides_with = "monochrome_output")]
     color_output: bool,
@@ -106,6 +114,10 @@ fn main() -> ExitCode {
     let opts = OutputOptions {
         format: if cli.table {
             Format::Table
+        } else if cli.csv {
+            Format::Csv
+        } else if cli.tsv {
+            Format::Tsv
         } else {
             Format::Json
         },
