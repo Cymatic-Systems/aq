@@ -1,0 +1,244 @@
+//! End-to-end tests of the `aq` binary.
+
+mod common;
+
+use std::path::PathBuf;
+
+use assert_cmd::Command;
+use predicates::prelude::*;
+use tempfile::TempDir;
+
+use common::sample;
+
+struct Fixture {
+    _dir: TempDir,
+    file: PathBuf,
+    stream: PathBuf,
+}
+
+/// Sample data written in both IPC formats, split across several batches.
+fn fixture() -> Fixture {
+    let dir = TempDir::new().unwrap();
+    let batch = sample::people();
+    let file = dir.path().join("people.arrow");
+    let stream = dir.path().join("people.arrows");
+    sample::write_file(&file, &batch, 4);
+    sample::write_stream(&stream, &batch, 4);
+    Fixture {
+        _dir: dir,
+        file,
+        stream,
+    }
+}
+
+fn aq() -> Command {
+    Command::cargo_bin("aq").unwrap()
+}
+
+fn stdout_of(args: &[&str], input: &PathBuf) -> String {
+    let out = aq().args(args).arg(input).output().unwrap();
+    assert!(
+        out.status.success(),
+        "aq {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn file_and_stream_formats_agree() {
+    let f = fixture();
+    let a = stdout_of(&["-c", "."], &f.file);
+    let b = stdout_of(&["-c", "."], &f.stream);
+    assert_eq!(a, b);
+    assert_eq!(a.lines().count(), 6);
+    assert_eq!(
+        a.lines().next().unwrap(),
+        r#"{"id":1,"name":"Alice","age":34,"country":"IE","score":88.5,"tags":["admin","dev"],"address":{"city":"Dublin","zip":"D02"},"joined":"2024-01-15","last_login":"2024-05-29T16:26:40Z"}"#
+    );
+}
+
+#[test]
+fn reads_stdin_in_both_formats() {
+    let f = fixture();
+    for input in [&f.file, &f.stream] {
+        aq().arg("length")
+            .pipe_stdin(input)
+            .unwrap()
+            .assert()
+            .success()
+            .stdout("6\n");
+        aq().args(["length", "-"])
+            .pipe_stdin(input)
+            .unwrap()
+            .assert()
+            .success()
+            .stdout("6\n");
+    }
+}
+
+#[test]
+fn multiple_files_are_concatenated() {
+    let f = fixture();
+    aq().args(["length"])
+        .arg(&f.file)
+        .arg(&f.stream)
+        .assert()
+        .success()
+        .stdout("12\n");
+}
+
+#[test]
+fn file_only_argument_means_identity() {
+    let f = fixture();
+    let out = aq().arg(&f.file).output().unwrap();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .starts_with("{\n  \"id\": 1,")
+    );
+}
+
+#[test]
+fn filter_pipeline() {
+    let f = fixture();
+    let out = stdout_of(
+        &[
+            "-c",
+            "select(.age > 30) | {name, age} | sort_by(.age; desc) | head(2)",
+        ],
+        &f.file,
+    );
+    assert_eq!(
+        out,
+        "{\"name\":null,\"age\":52}\n{\"name\":\"Carol\",\"age\":45}\n"
+    );
+}
+
+#[test]
+fn raw_output() {
+    let f = fixture();
+    let out = stdout_of(&["-r", ".address.city | ascii_upcase | head(2)"], &f.stream);
+    assert_eq!(out, "DUBLIN\nAUSTIN\n");
+}
+
+#[test]
+fn temporal_comparisons() {
+    let f = fixture();
+    let out = stdout_of(
+        &["-r", r#"select(.joined >= "2024-01-01") | .name"#],
+        &f.file,
+    );
+    assert_eq!(out, "Alice\nDave\n");
+    let out = stdout_of(
+        &[
+            "-r",
+            r#"select(.last_login < "2024-06-15T00:00:00Z") | .name"#,
+        ],
+        &f.file,
+    );
+    // Like jq, null sorts before every value, so Carol (null last_login) matches.
+    assert_eq!(out, "Alice\nBob\nCarol\n");
+    let out = stdout_of(
+        &[
+            "-r",
+            r#"select(.last_login != null and .last_login < "2024-06-15T00:00:00Z") | .name"#,
+        ],
+        &f.file,
+    );
+    assert_eq!(out, "Alice\nBob\n");
+}
+
+#[test]
+fn group_by_aggregates() {
+    let f = fixture();
+    let out = stdout_of(
+        &[
+            "-c",
+            "group_by(.country) | {country, n: count, avg_age: mean(.age), best: max(.score)}",
+        ],
+        &f.file,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "{\"country\":\"FR\",\"n\":1,\"avg_age\":null,\"best\":75.25}\n",
+            "{\"country\":\"IE\",\"n\":3,\"avg_age\":43.666666666666664,\"best\":99.0}\n",
+            "{\"country\":\"US\",\"n\":2,\"avg_age\":29.5,\"best\":92.0}\n",
+        )
+    );
+}
+
+#[test]
+fn table_output() {
+    let f = fixture();
+    let out = stdout_of(&["-t", "{id, name} | head(2)"], &f.file);
+    assert_eq!(
+        out,
+        "+----+-------+\n| id | name  |\n+----+-------+\n| 1  | Alice |\n| 2  | Bob   |\n+----+-------+\n"
+    );
+}
+
+#[test]
+fn slurp_output() {
+    let f = fixture();
+    let out = stdout_of(&["-s", "-c", ".id"], &f.file);
+    assert_eq!(out, "[1,2,3,4,5,6]\n");
+}
+
+#[test]
+fn schema_flag() {
+    let f = fixture();
+    let out = stdout_of(&["--schema", "-c"], &f.file);
+    let first = out.lines().next().unwrap();
+    assert_eq!(first, r#"{"name":"id","type":"Int32","nullable":false}"#);
+    assert_eq!(out.lines().count(), 9);
+    assert!(
+        out.contains(r#""type":"Timestamp(ms, \"UTC\")""#) || out.contains("Timestamp("),
+        "{out}"
+    );
+}
+
+#[test]
+fn syntax_error_exits_3_with_caret() {
+    let f = fixture();
+    aq().arg("select(.a > ")
+        .arg(&f.file)
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("syntax error").and(predicate::str::contains("^")));
+}
+
+#[test]
+fn runtime_errors_exit_5() {
+    let f = fixture();
+    aq().arg(".nope")
+        .arg(&f.file)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("no field named \"nope\""));
+    aq().args([".", "/definitely/not/here.arrow"])
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("/definitely/not/here.arrow"));
+    aq().arg(".")
+        .write_stdin("this is not arrow")
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("not an Arrow IPC file or stream"));
+}
+
+#[test]
+fn mismatched_schemas_are_rejected() {
+    let f = fixture();
+    let other = f._dir.path().join("other.arrow");
+    let batch = sample::people().project(&[0, 1]).unwrap();
+    sample::write_file(&other, &batch, 10);
+    aq().arg(".")
+        .arg(&f.file)
+        .arg(&other)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("does not match"));
+}

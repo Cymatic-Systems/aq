@@ -1,0 +1,279 @@
+//! Rendering results as JSON or as a pretty table.
+
+use std::io::Write;
+use std::sync::Arc;
+
+use anyhow::Result;
+use arrow::array::{Array, ArrayRef, AsArray, GenericListArray, OffsetSizeTrait, RecordBatch};
+use arrow::compute::{cast, take};
+use arrow::datatypes::*;
+use arrow::util::display::{ArrayFormatter, FormatOptions};
+use arrow::util::pretty::pretty_format_batches;
+use serde_json::{Map, Value as J};
+
+use crate::eval::Value;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutputOptions {
+    /// One JSON value per line.
+    pub compact: bool,
+    /// Print strings without quotes.
+    pub raw: bool,
+    /// Pretty ASCII table instead of JSON.
+    pub table: bool,
+    /// Collect all rows into a single JSON array.
+    pub slurp: bool,
+}
+
+/// Rows are converted to JSON in chunks to bound memory use.
+const CHUNK: usize = 8192;
+
+pub fn write_value(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result<()> {
+    if opts.table {
+        return write_table(v, opts, w);
+    }
+    match v {
+        Value::Table(rows) | Value::Column { array: rows, .. } => {
+            if opts.slurp {
+                write_json(&J::Array(to_json(rows)?), opts, w)
+            } else {
+                for start in (0..rows.len()).step_by(CHUNK) {
+                    let len = CHUNK.min(rows.len() - start);
+                    for j in to_json(&rows.slice(start, len))? {
+                        write_json(&j, opts, w)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        Value::Grouped { rows, groups } => {
+            let rows = rows.rows().expect("table or column");
+            let mut all = Vec::new();
+            for g in groups {
+                let group = J::Array(to_json(&take(rows.as_ref(), g, None)?)?);
+                if opts.slurp {
+                    all.push(group);
+                } else {
+                    write_json(&group, opts, w)?;
+                }
+            }
+            if opts.slurp {
+                write_json(&J::Array(all), opts, w)?;
+            }
+            Ok(())
+        }
+        Value::Json(j) => write_json(j, opts, w),
+    }
+}
+
+fn write_json(j: &J, opts: OutputOptions, w: &mut impl Write) -> Result<()> {
+    match j {
+        J::String(s) if opts.raw => w.write_all(s.as_bytes())?,
+        _ if opts.compact => serde_json::to_writer(&mut *w, j)?,
+        _ => serde_json::to_writer_pretty(&mut *w, j)?,
+    }
+    w.write_all(b"\n")?;
+    Ok(())
+}
+
+fn write_table(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result<()> {
+    match v {
+        Value::Table(rows) => {
+            let batch = RecordBatch::from(rows.as_struct());
+            writeln!(w, "{}", pretty_format_batches(&[batch])?)?;
+        }
+        Value::Column { array, name } => {
+            let batch =
+                RecordBatch::try_from_iter_with_nullable([(name.as_str(), array.clone(), true)])?;
+            writeln!(w, "{}", pretty_format_batches(&[batch])?)?;
+        }
+        Value::Grouped { rows, groups } => {
+            for (i, g) in groups.iter().enumerate() {
+                if i > 0 {
+                    writeln!(w)?;
+                }
+                let r = rows.rows().expect("table or column");
+                let part = rows_with(rows, take(r.as_ref(), g, None)?);
+                write_table(&part, opts, w)?;
+            }
+        }
+        Value::Json(j) => write_json(j, opts, w)?,
+    }
+    Ok(())
+}
+
+fn rows_with(v: &Value, rows: ArrayRef) -> Value {
+    match v {
+        Value::Column { name, .. } => Value::Column {
+            array: rows,
+            name: name.clone(),
+        },
+        _ => Value::Table(rows),
+    }
+}
+
+fn float_json(f: f64) -> J {
+    serde_json::Number::from_f64(f).map_or(J::Null, J::Number)
+}
+
+macro_rules! prim {
+    ($a:expr, $t:ty, $f:expr) => {
+        $a.as_primitive::<$t>()
+            .iter()
+            .map(|v| v.map($f).unwrap_or(J::Null))
+            .collect()
+    };
+}
+
+/// Convert every element of `a` into a JSON value.
+pub fn to_json(a: &ArrayRef) -> Result<Vec<J>> {
+    let n = a.len();
+    let out: Vec<J> = match a.data_type() {
+        DataType::Null => vec![J::Null; n],
+        DataType::Boolean => a
+            .as_boolean()
+            .iter()
+            .map(|v| v.map_or(J::Null, J::Bool))
+            .collect(),
+        DataType::Int8 => prim!(a, Int8Type, J::from),
+        DataType::Int16 => prim!(a, Int16Type, J::from),
+        DataType::Int32 => prim!(a, Int32Type, J::from),
+        DataType::Int64 => prim!(a, Int64Type, J::from),
+        DataType::UInt8 => prim!(a, UInt8Type, J::from),
+        DataType::UInt16 => prim!(a, UInt16Type, J::from),
+        DataType::UInt32 => prim!(a, UInt32Type, J::from),
+        DataType::UInt64 => prim!(a, UInt64Type, J::from),
+        // Go through the shortest decimal representation so that 0.1f32
+        // prints as 0.1 rather than 0.10000000149011612.
+        DataType::Float16 => prim!(a, Float16Type, |v| float_json(
+            v.to_f32().to_string().parse().unwrap_or(f64::NAN)
+        )),
+        DataType::Float32 => prim!(a, Float32Type, |v: f32| float_json(
+            v.to_string().parse().unwrap_or(f64::NAN)
+        )),
+        DataType::Float64 => prim!(a, Float64Type, float_json),
+        DataType::Utf8 => strs(a.as_string::<i32>().iter()),
+        DataType::LargeUtf8 => strs(a.as_string::<i64>().iter()),
+        DataType::Utf8View => strs(a.as_string_view().iter()),
+        DataType::Decimal32(..)
+        | DataType::Decimal64(..)
+        | DataType::Decimal128(..)
+        | DataType::Decimal256(..) => {
+            let f = cast(a.as_ref(), &DataType::Float64)?;
+            prim!(f, Float64Type, float_json)
+        }
+        DataType::List(_) => lists(a.as_list::<i32>())?,
+        DataType::LargeList(_) => lists(a.as_list::<i64>())?,
+        DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) => {
+            let l = cast(a.as_ref(), &DataType::LargeList(f.clone()))?;
+            lists(l.as_list::<i64>())?
+        }
+        DataType::Struct(fields) => {
+            let s = a.as_struct();
+            let mut children: Vec<_> = s
+                .columns()
+                .iter()
+                .map(|c| to_json(c).map(Vec::into_iter))
+                .collect::<Result<_>>()?;
+            (0..n)
+                .map(|i| {
+                    let mut obj = Map::with_capacity(fields.len());
+                    for (f, c) in fields.iter().zip(children.iter_mut()) {
+                        obj.insert(f.name().clone(), c.next().unwrap_or(J::Null));
+                    }
+                    if s.is_null(i) {
+                        J::Null
+                    } else {
+                        J::Object(obj)
+                    }
+                })
+                .collect()
+        }
+        DataType::Map(..) => {
+            let m = a.as_map();
+            let keys = to_json(m.keys())?;
+            let values = to_json(m.values())?;
+            let offsets = m.value_offsets();
+            (0..n)
+                .map(|i| {
+                    if m.is_null(i) {
+                        return J::Null;
+                    }
+                    let range = offsets[i] as usize..offsets[i + 1] as usize;
+                    if keys[range.clone()].iter().all(J::is_string) {
+                        J::Object(
+                            range
+                                .map(|j| (keys[j].as_str().unwrap().to_string(), values[j].clone()))
+                                .collect(),
+                        )
+                    } else {
+                        J::Array(
+                            range
+                                .map(|j| {
+                                    let mut o = Map::new();
+                                    o.insert("key".into(), keys[j].clone());
+                                    o.insert("value".into(), values[j].clone());
+                                    J::Object(o)
+                                })
+                                .collect(),
+                        )
+                    }
+                })
+                .collect()
+        }
+        DataType::Dictionary(_, v) => {
+            let v = v.as_ref().clone();
+            to_json(&cast(a.as_ref(), &v)?)?
+        }
+        DataType::RunEndEncoded(_, v) => to_json(&cast(a.as_ref(), v.data_type())?)?,
+        // Temporal, binary, intervals, ...: use Arrow's display formatting
+        // (ISO 8601 for dates and timestamps, hex for binary).
+        _ => {
+            let opts = FormatOptions::default();
+            let fmt = ArrayFormatter::try_new(a.as_ref(), &opts)?;
+            (0..n)
+                .map(|i| {
+                    if a.is_null(i) {
+                        J::Null
+                    } else {
+                        J::String(fmt.value(i).to_string())
+                    }
+                })
+                .collect()
+        }
+    };
+    Ok(out)
+}
+
+fn strs<'a>(it: impl Iterator<Item = Option<&'a str>>) -> Vec<J> {
+    it.map(|v| v.map_or(J::Null, |s| J::String(s.to_string())))
+        .collect()
+}
+
+fn lists<O: OffsetSizeTrait>(l: &GenericListArray<O>) -> Result<Vec<J>> {
+    // Only convert the referenced slice of the child array.
+    let offsets = l.value_offsets();
+    let (first, last) = (
+        offsets.first().map_or(0, |o| o.as_usize()),
+        offsets.last().map_or(0, |o| o.as_usize()),
+    );
+    let values: Arc<dyn Array> = l.values().slice(first, last - first);
+    let mut values = to_json(&values)?.into_iter();
+    let mut cursor = first;
+    Ok((0..l.len())
+        .map(|i| {
+            let (start, end) = (offsets[i].as_usize(), offsets[i + 1].as_usize());
+            // Offsets are monotonic, so skip any gap and take this row's run.
+            for _ in cursor..start {
+                values.next();
+            }
+            let items: Vec<J> = values.by_ref().take(end - start).collect();
+            cursor = end;
+            if l.is_null(i) {
+                J::Null
+            } else {
+                J::Array(items)
+            }
+        })
+        .collect())
+}

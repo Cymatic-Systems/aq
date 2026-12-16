@@ -1,0 +1,16 @@
+[package]
+name = "aq"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+arrow = { version = "60.2.0", default-features = false, features = ["ipc", "prettyprint", "chrono-tz"] }
+clap = { version = "4.6.10", features = ["derive"] }
+regex = "1.13.2"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile = "3.27.0"

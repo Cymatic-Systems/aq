@@ -1,0 +1,606 @@
+//! Pipeline evaluation.
+//!
+//! The value flowing through a pipeline is a [`Value`]: a table of rows, a
+//! column of values, a grouped table, or a plain JSON value. Table-level
+//! operations (`select`, `sort_by`, `group_by`, ...) are handled here; all
+//! row-wise expressions are delegated to the vectorized evaluator in
+//! [`expr`].
+
+pub mod agg;
+pub mod expr;
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail, ensure};
+use arrow::array::{
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, StructArray, UInt32Array,
+};
+use arrow::compute::{concat, filter, take};
+use arrow::datatypes::DataType;
+
+use crate::ast::{Expr, Lit};
+use agg::{contains_agg, eval_agg, eval_rowwise, group_indices, sort_indices};
+use expr::{const_int, const_value, list_explode, truthy};
+
+/// The value flowing through a pipeline.
+#[derive(Debug, Clone)]
+pub enum Value {
+    /// A table: one row per element of the struct array.
+    Table(ArrayRef),
+    /// A stream of plain values (e.g. the result of `.name`).
+    Column { array: ArrayRef, name: String },
+    /// The result of `group_by`: `rows` (a Table or Column) split into groups.
+    Grouped {
+        rows: Box<Value>,
+        groups: Vec<UInt32Array>,
+    },
+    /// A JSON value (from literals, `keys`, out-of-range indexing, ...).
+    Json(serde_json::Value),
+}
+
+impl Value {
+    pub fn from_batch(batch: RecordBatch) -> Value {
+        Value::Table(Arc::new(StructArray::from(batch)))
+    }
+
+    /// The row array of a Table or Column.
+    pub fn rows(&self) -> Option<&ArrayRef> {
+        match self {
+            Value::Table(a) | Value::Column { array: a, .. } => Some(a),
+            _ => None,
+        }
+    }
+
+    fn is_table(&self) -> bool {
+        matches!(self, Value::Table(_))
+    }
+
+    /// Same kind of value (Table/Column) with different rows.
+    fn with_rows(&self, rows: ArrayRef) -> Value {
+        match self {
+            Value::Column { name, .. } => Value::Column {
+                array: rows,
+                name: name.clone(),
+            },
+            _ => Value::Table(rows),
+        }
+    }
+}
+
+/// Names of functions that operate on a whole table / stream of rows.
+const TABLE_OPS: &[&str] = &[
+    "select",
+    "map",
+    "sort_by",
+    "sort",
+    "group_by",
+    "unique_by",
+    "unique",
+    "head",
+    "limit",
+    "tail",
+    "reverse",
+    "first",
+    "last",
+    "keys",
+    "keys_unsorted",
+    "columns",
+    "schema",
+];
+
+pub fn is_table_op(name: &str) -> bool {
+    TABLE_OPS.contains(&name)
+}
+
+/// Evaluate a filter against an input value.
+pub fn eval(e: &Expr, input: Value) -> Result<Value> {
+    eval_value(e, input, false)
+}
+
+/// `force_agg`: evaluate row-wise expressions in aggregate mode (one result
+/// per input). Used inside groups.
+fn eval_value(e: &Expr, input: Value, force_agg: bool) -> Result<Value> {
+    match input {
+        Value::Json(j) => eval_json(e, j, force_agg),
+        Value::Grouped { rows, groups } => eval_grouped(e, *rows, groups),
+        rows => eval_rows(e, rows, force_agg),
+    }
+}
+
+fn eval_rows(e: &Expr, v: Value, force_agg: bool) -> Result<Value> {
+    let rows = v.rows().expect("table or column").clone();
+    let is_table = v.is_table();
+    match e {
+        Expr::Identity => Ok(v),
+        Expr::Pipe(a, b) => {
+            let mid = eval_value(a, v, force_agg)?;
+            eval_value(b, mid, force_agg)
+        }
+        Expr::Literal(l) => Ok(Value::Json(lit_json(l))),
+        Expr::Iterate(base) if matches!(base.as_ref(), Expr::Identity) => {
+            if is_table {
+                // A table already is a stream of rows.
+                Ok(v)
+            } else {
+                Ok(v.with_rows(list_explode(&rows)?))
+            }
+        }
+        Expr::Index(base, idx) if matches!(base.as_ref(), Expr::Identity) => {
+            match const_value(idx)? {
+                Lit::Int(i) => Ok(nth_row(&v, &rows, i)),
+                Lit::Str(_) => eval_rowwise_value(e, v, force_agg),
+                _ => bail!("index must be an integer literal"),
+            }
+        }
+        Expr::Slice(base, from, to) if matches!(base.as_ref(), Expr::Identity) => {
+            let n = rows.len() as i64;
+            let resolve = |x: &Option<Box<Expr>>, default: i64| -> Result<usize> {
+                let i = match x {
+                    Some(x) => const_int(x)?,
+                    None => default,
+                };
+                let i = if i < 0 { n + i } else { i };
+                Ok(i.clamp(0, n) as usize)
+            };
+            let from = resolve(from, 0)?;
+            let to = resolve(to, n)?.max(from);
+            Ok(v.with_rows(rows.slice(from, to - from)))
+        }
+        Expr::Call(name, args) if is_table_op(name) => table_op(name, args, v, force_agg),
+        Expr::Call(name, args) if name == "length" && args.is_empty() && is_table => {
+            Ok(scalar_column(rows.len() as i64, "length"))
+        }
+        Expr::Comma(..) => {
+            bail!("`,` (multiple outputs) is only supported inside sort_by/group_by/unique_by")
+        }
+        _ => eval_rowwise_value(e, v, force_agg),
+    }
+}
+
+/// Evaluate a row-wise expression, in aggregate mode when it contains
+/// aggregates (or `force_agg`).
+fn eval_rowwise_value(e: &Expr, v: Value, force_agg: bool) -> Result<Value> {
+    let rows = v.rows().expect("table or column");
+    let is_table = v.is_table();
+    let out = if force_agg || contains_agg(e, is_table) {
+        eval_agg(e, rows, is_table)?
+    } else {
+        eval_rowwise(e, rows, is_table)?
+    };
+    Ok(wrap_result(e, out))
+}
+
+fn wrap_result(e: &Expr, out: ArrayRef) -> Value {
+    if matches!(e, Expr::Object(_)) {
+        Value::Table(out)
+    } else {
+        Value::Column {
+            array: out,
+            name: e.label(),
+        }
+    }
+}
+
+fn scalar_column(n: i64, name: &str) -> Value {
+    Value::Column {
+        array: Arc::new(Int64Array::from(vec![n])),
+        name: name.to_string(),
+    }
+}
+
+fn nth_row(v: &Value, rows: &ArrayRef, i: i64) -> Value {
+    let n = rows.len() as i64;
+    let k = if i < 0 { n + i } else { i };
+    if (0..n).contains(&k) {
+        v.with_rows(rows.slice(k as usize, 1))
+    } else {
+        Value::Json(serde_json::Value::Null)
+    }
+}
+
+fn lit_json(l: &Lit) -> serde_json::Value {
+    match l {
+        Lit::Null => serde_json::Value::Null,
+        Lit::Bool(b) => (*b).into(),
+        Lit::Int(i) => (*i).into(),
+        Lit::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Lit::Str(s) => s.clone().into(),
+    }
+}
+
+fn arity(name: &str, args: &[Expr], allowed: &[usize]) -> Result<()> {
+    ensure!(
+        allowed.contains(&args.len()),
+        "`{name}` takes {} argument(s), got {}",
+        allowed
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(" or "),
+        args.len()
+    );
+    Ok(())
+}
+
+/// Evaluate sort/group keys (`.a, .b`) for every row.
+fn eval_keys(arg: &Expr, rows: &ArrayRef, is_table: bool) -> Result<Vec<ArrayRef>> {
+    arg.flatten_comma()
+        .into_iter()
+        .map(|k| eval_rowwise(k, rows, is_table))
+        .collect()
+}
+
+fn sort_direction(arg: Option<&Expr>) -> Result<bool> {
+    match arg {
+        None => Ok(false),
+        Some(Expr::Call(n, a)) if a.is_empty() && n == "desc" => Ok(true),
+        Some(Expr::Call(n, a)) if a.is_empty() && n == "asc" => Ok(false),
+        Some(Expr::Literal(Lit::Str(s))) if s == "desc" => Ok(true),
+        Some(Expr::Literal(Lit::Str(s))) if s == "asc" => Ok(false),
+        Some(_) => bail!("sort direction must be `asc` or `desc`"),
+    }
+}
+
+fn take_rows(v: &Value, rows: &ArrayRef, idx: &UInt32Array) -> Result<Value> {
+    Ok(v.with_rows(take(rows.as_ref(), idx, None)?))
+}
+
+fn table_op(name: &str, args: &[Expr], v: Value, force_agg: bool) -> Result<Value> {
+    let rows = v.rows().expect("table or column").clone();
+    let is_table = v.is_table();
+    let n = rows.len();
+    match name {
+        "select" => {
+            arity(name, args, &[1])?;
+            let pred = eval_rowwise(&args[0], &rows, is_table)?;
+            let mask = truthy(&pred)?;
+            Ok(v.with_rows(filter(rows.as_ref(), &mask)?))
+        }
+        "map" => {
+            arity(name, args, &[1])?;
+            eval_map(&args[0], v)
+        }
+        "sort_by" | "sort" => {
+            let (key, dir) = if name == "sort" {
+                arity(name, args, &[0, 1])?;
+                (&Expr::Identity, args.first())
+            } else {
+                arity(name, args, &[1, 2])?;
+                (&args[0], args.get(1))
+            };
+            let desc = sort_direction(dir)?;
+            let keys = eval_keys(key, &rows, is_table)?;
+            take_rows(&v, &rows, &sort_indices(&keys, desc)?)
+        }
+        "group_by" => {
+            arity(name, args, &[1])?;
+            let keys = eval_keys(&args[0], &rows, is_table)?;
+            let groups = group_indices(&keys)?;
+            Ok(Value::Grouped {
+                rows: Box::new(v),
+                groups,
+            })
+        }
+        "unique_by" | "unique" => {
+            let key = if name == "unique" {
+                arity(name, args, &[0])?;
+                &Expr::Identity
+            } else {
+                arity(name, args, &[1])?;
+                &args[0]
+            };
+            let keys = eval_keys(key, &rows, is_table)?;
+            let firsts: UInt32Array = group_indices(&keys)?
+                .iter()
+                .map(|g| g.value(0))
+                .collect::<Vec<_>>()
+                .into();
+            take_rows(&v, &rows, &firsts)
+        }
+        "head" | "limit" => {
+            arity(name, args, &[if name == "head" { 0 } else { 1 }, 1, 2])?;
+            let k = match args.first() {
+                Some(a) => count_arg(name, a)?,
+                None => 10,
+            };
+            let v = match args.get(1) {
+                Some(f) => eval_value(f, v, force_agg)?,
+                None => v,
+            };
+            match v.rows() {
+                Some(rows) => Ok(v.with_rows(rows.slice(0, k.min(rows.len())))),
+                None => eval_value(&Expr::Call(name.into(), args[..1].to_vec()), v, force_agg),
+            }
+        }
+        "tail" => {
+            arity(name, args, &[1])?;
+            let k = count_arg(name, &args[0])?.min(n);
+            Ok(v.with_rows(rows.slice(n - k, k)))
+        }
+        "reverse" => {
+            arity(name, args, &[0])?;
+            let idx: UInt32Array = (0..n as u32).rev().collect::<Vec<_>>().into();
+            take_rows(&v, &rows, &idx)
+        }
+        "first" | "last" => {
+            arity(name, args, &[0, 1])?;
+            let v = match args.first() {
+                Some(f) => eval_value(f, v, force_agg)?,
+                None => v,
+            };
+            let i = if name == "first" { 0 } else { -1 };
+            match v.rows() {
+                Some(rows) => Ok(nth_row(&v, &rows.clone(), i)),
+                None => eval_value(&Expr::Call(name.into(), vec![]), v, force_agg),
+            }
+        }
+        "keys" | "keys_unsorted" | "columns" => {
+            arity(name, args, &[0])?;
+            let DataType::Struct(fields) = rows.data_type() else {
+                bail!(
+                    "`{name}` requires a table, got a column of type {}",
+                    rows.data_type()
+                );
+            };
+            let mut names: Vec<String> = fields.iter().map(|f| f.name().clone()).collect();
+            if name == "keys" {
+                names.sort();
+            }
+            Ok(Value::Json(names.into()))
+        }
+        "schema" => {
+            arity(name, args, &[0])?;
+            let fields: Vec<_> = match rows.data_type() {
+                DataType::Struct(fields) => fields.iter().cloned().collect(),
+                dt => vec![Arc::new(arrow::datatypes::Field::new(
+                    match &v {
+                        Value::Column { name, .. } => name.clone(),
+                        _ => "value".into(),
+                    },
+                    dt.clone(),
+                    true,
+                ))],
+            };
+            let names: StringArray = fields.iter().map(|f| Some(f.name().as_str())).collect();
+            let types: StringArray = fields
+                .iter()
+                .map(|f| Some(f.data_type().to_string()))
+                .collect();
+            let nullable: BooleanArray = fields.iter().map(|f| Some(f.is_nullable())).collect();
+            let batch = RecordBatch::try_from_iter([
+                ("name", Arc::new(names) as ArrayRef),
+                ("type", Arc::new(types) as ArrayRef),
+                ("nullable", Arc::new(nullable) as ArrayRef),
+            ])?;
+            Ok(Value::from_batch(batch))
+        }
+        _ => unreachable!("not a table op: {name}"),
+    }
+}
+
+fn count_arg(name: &str, e: &Expr) -> Result<usize> {
+    let k = const_int(e).with_context(|| format!("argument of `{name}`"))?;
+    ensure!(k >= 0, "`{name}` expects a non-negative count, got {k}");
+    Ok(k as usize)
+}
+
+/// `map(f)`: apply `f` to every row. Aggregates inside `f` are broadcast
+/// rather than collapsing the table to one row.
+fn eval_map(f: &Expr, v: Value) -> Result<Value> {
+    match f {
+        Expr::Identity => Ok(v),
+        Expr::Pipe(a, b) => {
+            let mid = eval_map(a, v)?;
+            if mid.rows().is_some() {
+                eval_map(b, mid)
+            } else {
+                eval(b, mid)
+            }
+        }
+        Expr::Call(name, _) if name == "select" => eval(f, v),
+        _ => {
+            let rows = v.rows().expect("table or column");
+            let out = eval_rowwise(f, rows, v.is_table())?;
+            Ok(wrap_result(f, out))
+        }
+    }
+}
+
+/// Operations on the output of `group_by`. Mirrors jq's array-of-arrays
+/// semantics: `length` counts groups, `map(f)` / `{...}` produce one result
+/// per group, `select(f)` filters groups.
+fn eval_grouped(e: &Expr, rows: Value, groups: Vec<UInt32Array>) -> Result<Value> {
+    let regroup = |groups: Vec<UInt32Array>| Value::Grouped {
+        rows: Box::new(rows.clone()),
+        groups,
+    };
+    let group_value = |g: &UInt32Array| -> Result<Value> {
+        let r = rows.rows().expect("table or column");
+        Ok(rows.with_rows(take(r.as_ref(), g, None)?))
+    };
+    match e {
+        Expr::Identity | Expr::Iterate(_) => Ok(regroup(groups)),
+        Expr::Pipe(a, b) => {
+            let mid = eval_grouped(a, rows, groups)?;
+            eval(b, mid)
+        }
+        Expr::Literal(l) => Ok(Value::Json(lit_json(l))),
+        Expr::Call(name, args) if name == "length" && args.is_empty() => {
+            Ok(scalar_column(groups.len() as i64, "length"))
+        }
+        Expr::Call(name, args) if name == "map" && args.len() == 1 => {
+            per_group(&args[0], &groups, group_value)
+        }
+        Expr::Call(name, args) if name == "select" && args.len() == 1 => {
+            let mut keep = Vec::new();
+            for g in groups {
+                let r = eval_value(&args[0], group_value(&g)?, true)?;
+                let r = r
+                    .rows()
+                    .context("`select` condition on a group must produce a value")?;
+                if r.len() == 1 && truthy(r)?.value(0) {
+                    keep.push(g);
+                }
+            }
+            Ok(regroup(keep))
+        }
+        Expr::Call(name, args) if matches!(name.as_str(), "head" | "limit") && args.len() <= 1 => {
+            let k = match args.first() {
+                Some(a) => count_arg(name, a)?,
+                None => 10,
+            };
+            Ok(regroup(groups.into_iter().take(k).collect()))
+        }
+        Expr::Call(name, args) if name == "tail" && args.len() == 1 => {
+            let k = count_arg(name, &args[0])?;
+            let skip = groups.len().saturating_sub(k);
+            Ok(regroup(groups.into_iter().skip(skip).collect()))
+        }
+        Expr::Call(name, args) if name == "reverse" && args.is_empty() => {
+            Ok(regroup(groups.into_iter().rev().collect()))
+        }
+        Expr::Call(name, args) if matches!(name.as_str(), "first" | "last") && args.is_empty() => {
+            let g = if name == "first" {
+                groups.first()
+            } else {
+                groups.last()
+            };
+            match g {
+                Some(g) => group_value(g),
+                None => Ok(Value::Json(serde_json::Value::Null)),
+            }
+        }
+        Expr::Index(base, idx) if matches!(base.as_ref(), Expr::Identity) => {
+            let i = const_int(idx)?;
+            let n = groups.len() as i64;
+            let k = if i < 0 { n + i } else { i };
+            if (0..n).contains(&k) {
+                group_value(&groups[k as usize])
+            } else {
+                Ok(Value::Json(serde_json::Value::Null))
+            }
+        }
+        Expr::Call(name, _) if is_table_op(name) => {
+            bail!(
+                "`{name}` is not supported after `group_by` (use `map(...)` to apply it to each group)"
+            )
+        }
+        _ => per_group(e, &groups, group_value),
+    }
+}
+
+/// Apply `f` to each group in aggregate mode and concatenate the results.
+fn per_group(
+    f: &Expr,
+    groups: &[UInt32Array],
+    group_value: impl Fn(&UInt32Array) -> Result<Value>,
+) -> Result<Value> {
+    let mut outs: Vec<ArrayRef> = Vec::with_capacity(groups.len());
+    let mut kind: Option<Value> = None;
+    for g in groups {
+        let r = eval_value(f, group_value(g)?, true)?;
+        let Some(arr) = r.rows() else {
+            bail!("the expression applied to each group must produce table or column values");
+        };
+        if let Some(k) = &kind {
+            ensure!(
+                k.is_table() == r.is_table(),
+                "groups produced different kinds of results"
+            );
+        }
+        outs.push(arr.clone());
+        kind.get_or_insert(r);
+    }
+    let Some(kind) = kind else {
+        return Ok(wrap_result(f, Arc::new(arrow::array::NullArray::new(0))));
+    };
+    let refs: Vec<&dyn Array> = outs.iter().map(|a| a.as_ref()).collect();
+    let all = concat(&refs).context("groups produced results of different types")?;
+    Ok(kind.with_rows(all))
+}
+
+/// Minimal evaluation over JSON values (results of `keys`, literals, ...).
+fn eval_json(e: &Expr, j: serde_json::Value, force_agg: bool) -> Result<Value> {
+    use serde_json::Value as J;
+    match e {
+        Expr::Identity => Ok(Value::Json(j)),
+        Expr::Pipe(a, b) => {
+            let mid = eval_json(a, j, force_agg)?;
+            eval_value(b, mid, force_agg)
+        }
+        Expr::Literal(l) => Ok(Value::Json(lit_json(l))),
+        Expr::Call(name, args) if name == "length" && args.is_empty() => {
+            Ok(Value::Json(match &j {
+                J::Null => 0.into(),
+                J::Array(a) => a.len().into(),
+                J::Object(o) => o.len().into(),
+                J::String(s) => s.chars().count().into(),
+                J::Number(n) => n
+                    .as_i64()
+                    .map(|i| J::from(i.abs()))
+                    .unwrap_or_else(|| n.as_f64().map(f64::abs).into()),
+                J::Bool(_) => bail!("boolean has no length"),
+            }))
+        }
+        Expr::Iterate(base) if matches!(base.as_ref(), Expr::Identity) => match j {
+            J::Array(items) if items.iter().all(|x| x.is_string() || x.is_null()) => {
+                let arr: StringArray = items.iter().map(|x| x.as_str()).collect();
+                Ok(Value::Column {
+                    array: Arc::new(arr),
+                    name: "value".into(),
+                })
+            }
+            _ => bail!("`.[]` is only supported on arrays of strings here"),
+        },
+        Expr::Field(..) | Expr::Index(..) => Ok(Value::Json(json_path(e, &j)?)),
+        _ => {
+            // Treat JSON scalars as a one-row column so ordinary expressions work.
+            let arr: ArrayRef = match &j {
+                J::Null => Arc::new(arrow::array::NullArray::new(1)),
+                J::Bool(b) => Arc::new(BooleanArray::from(vec![*b])),
+                J::Number(n) if n.is_i64() => Arc::new(Int64Array::from(vec![n.as_i64()])),
+                J::Number(n) => Arc::new(arrow::array::Float64Array::from(vec![n.as_f64()])),
+                J::String(s) => Arc::new(StringArray::from(vec![s.as_str()])),
+                _ => bail!("this operation is not supported on JSON arrays/objects"),
+            };
+            eval_rows(
+                e,
+                Value::Column {
+                    array: arr,
+                    name: "value".into(),
+                },
+                force_agg,
+            )
+        }
+    }
+}
+
+fn json_path(e: &Expr, j: &serde_json::Value) -> Result<serde_json::Value> {
+    use serde_json::Value as J;
+    Ok(match e {
+        Expr::Identity => j.clone(),
+        Expr::Field(base, name) => match json_path(base, j)? {
+            J::Object(o) => o.get(name).cloned().unwrap_or(J::Null),
+            J::Null => J::Null,
+            other => bail!("cannot get field {name:?} of {other}"),
+        },
+        Expr::Index(base, idx) => match json_path(base, j)? {
+            J::Array(a) => {
+                let i = const_int(idx)?;
+                let k = if i < 0 { a.len() as i64 + i } else { i };
+                usize::try_from(k)
+                    .ok()
+                    .and_then(|k| a.get(k).cloned())
+                    .unwrap_or(J::Null)
+            }
+            J::Null => J::Null,
+            other => bail!("cannot index {other} with a number"),
+        },
+        _ => bail!("unsupported expression on a JSON value"),
+    })
+}
+
+#[cfg(test)]
+mod tests;
