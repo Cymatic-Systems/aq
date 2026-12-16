@@ -10,40 +10,6 @@ Rehearsed on a 14-vCPU Linux VM. On that machine:
 - `aq` reads 3M rows from any of the files in about 1.4 s.
 - A `group_by` over all 3M rows takes about 4 s, including the read.
 
-## The talk: how it works
-
-About five minutes before the live part. Each heading is one point to make.
-
-**The problem.** More and more data moves around as Apache Arrow: pandas/pyarrow, Polars,
-DuckDB and Spark all use it, and Arrow Flight serves it over the network. It is a binary columnar
-format, so you can't `cat` it or `grep` it. To look at it you start a Python REPL and write code.
-
-**Arrow in one minute.**
-- Data is stored **by column**: each column is one contiguous typed buffer (plus a validity
-  bitmap for nulls), not a sequence of row objects.
-- The **IPC format** writes those buffers almost as they sit in memory, so reading is mostly
-  copying (or memory-mapping). There is no parsing.
-- There are two flavours. The **file** format (`.arrow`, also called Feather v2) has a footer for
-  random access. The **stream** format (`.arrows`) is what goes down a pipe or a socket, and it is
-  what Arrow Flight sends.
-- Buffers can be compressed with LZ4 or ZSTD, and many tools do that by default.
-
-**aq is jq for Arrow.**
-- `aq FILTER FILE`, with a jq-style filter language: `select`, `{a, b}`, `sort_by`,
-  `group_by`, `count`/`sum`/`mean`, string functions and so on.
-- It reads either IPC format, from files or stdin, and detects which one it got. It reads
-  compressed buffers, dictionary columns, large strings and string views: whatever the writer
-  chose.
-- Filters run **column by column on Arrow compute kernels**. `select(.fare > 50)` is one
-  comparison over a column of 3M floats, not 3M little JSON objects. Rows become JSON (or a
-  table) only when printed.
-
-**Honest limits.**
-- The whole input is loaded into memory: the 119 MB file becomes about 1 GB of RAM.
-- There are no joins yet, no `[...]` arrays, no variables or `reduce`, and no Parquet or Arrow
-  output.
-- Missing columns are errors, not `null` as in jq. That's deliberate, to catch typos.
-
 ## 1. The day before
 
 Needs Docker and Rust. The downloads are about 50 MB of data and 400 MB of Python packages.
@@ -88,9 +54,6 @@ aq -t 'select(.Zone | contains("Airport"))' zones.arrow
 aq -t 'group_by(.Borough) | {Borough, zones: count} | sort_by(.zones; desc)' zones.arrow
 ```
 
-> Say: "This is a binary columnar file. Normally I'd open Python to look inside. aq is jq for it:
-> the same filter language, but it works on columns."
-
 **The big file: what's in it?**
 
 ```sh
@@ -98,10 +61,6 @@ ls -lh trips*.arrow*
 aq --schema -t trips.arrow
 aq length trips.arrow                       # 2964624
 ```
-
-> Say: "3 million real taxi trips from January 2024, written by pyarrow with its default settings,
-> which means LZ4-compressed. The zone columns are dictionary-encoded. aq doesn't care: it reads
-> what the writer chose."
 
 **Real questions.**
 
@@ -114,9 +73,6 @@ time aq -t 'group_by(.pickup_zone) | {pickup_zone, trips: count, avg_fare: (mean
 
 Expected: JFK Airport is first with 145,240 trips at an average fare of $59.40, just ahead of
 Midtown Center (143,471, $15.21). LaGuardia is 9th. This takes about 4 s.
-
-> Say: "That's a group-by over 3 million rows on a laptop, in one line, straight from the file.
-> Each step is an Arrow compute kernel over a whole column."
 
 ```sh
 # Who tips? (In this data, cash tips aren't recorded.)
@@ -132,9 +88,7 @@ aq -t 'select(.pickup_zone == "JFK Airport" and .dropoff_borough == "Manhattan")
 
 Expected: `70.0` with 69,864 trips, then `-70.0` (677 refunds).
 
-> Say: "JFK to Manhattan is a flat $70 fare, and the data shows it, along with the refunds."
-
-**Real data is dirty.** This gets a laugh, and it shows why you want to look at your data.
+**Real data is dirty.**
 
 ```sh
 # January data... from 2002 and 2009?
@@ -147,9 +101,6 @@ aq 'select(.total_amount < 0) | length' trips.arrow          # 35504 refunds/voi
 aq 'select(.passenger_count == null) | length' trips.arrow   # 140162
 ```
 
-> Say: "Comparing a string with a timestamp column parses the string as a timestamp. Nulls
-> behave as in jq."
-
 **Same data, three writers.** Run the same query on each file:
 
 ```sh
@@ -160,19 +111,12 @@ done
 
 All three print `{"trips":145240,"avg_tip":8.86350240980447}`.
 
-> Say: "pyarrow with LZ4, Polars' own Rust writer with ZSTD and string views, and an
-> uncompressed stream. Three different files, the same answer to the last digit. (In rehearsal we
-> also diffed the full 3-million-row output of pyarrow's file against Polars'.)"
-
 **Streams on stdin.** The stream format is what pipes, sockets and Arrow Flight carry, so aq
 reads it from stdin like any Unix filter:
 
 ```sh
 cat trips.arrows | aq length                # 2964624
 ```
-
-> Say: "Anything that writes an Arrow stream to stdout can feed aq: a Flight client, a service,
-> another tool."
 
 **Optional: try the audience's question.** The column names are in `aq --schema -t trips.arrow`.
 
