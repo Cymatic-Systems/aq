@@ -1,19 +1,14 @@
 # aq live demo: real Arrow data, real Arrow tools
 
-`aq` runs on the host. Everything else is real Apache Arrow tooling:
-
-- **pyarrow** and **Polars** (in a Docker image) write one month of real NYC taxi trips, about
-  3 million rows, as Arrow IPC files. Each writer uses its own settings: LZ4, ZSTD and no
-  compression, plus dictionary, large-string and string-view columns.
-- An **Arrow Flight** server (pyarrow, in a container) serves the same data over gRPC, along
-  with a "live" feed that replays January in fast-forward.
-- A small Flight client on the host pipes what it receives into `aq` as an Arrow IPC stream.
+`aq` runs on the host and queries files written by real Apache Arrow tooling. The day before,
+**pyarrow** and **Polars** (in a Docker image) write one month of real NYC taxi trips, about
+3 million rows, as Arrow IPC files. Each writer uses its own settings: LZ4, ZSTD and no
+compression, plus dictionary, large-string and string-view columns. On the day it's one
+terminal, a data folder and `aq`.
 
 Rehearsed on a 14-vCPU Linux VM. On that machine:
 - `aq` reads 3M rows from any of the files in about 1.4 s.
 - A `group_by` over all 3M rows takes about 4 s, including the read.
-- Pulling the whole table over Flight into `aq` takes 5–6 s. Most of that is the VM's slow pipes,
-  not Flight or `aq`.
 
 ## The talk: how it works
 
@@ -58,8 +53,6 @@ cd ~/aq
 cargo build --release
 source demo/env.sh                                    # sets $DEMO, $DATA and the helpers
 docker build -t aq-demo-py $DEMO                      # pyarrow + Polars image, ~4 min
-python3 -m venv $DEMO/.venv && $DEMO/.venv/bin/pip install pyarrow==26.0.1   # host Flight client
-docker network create aq-demo
 
 mkdir -p $DATA && cd $DATA
 curl -fO https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet
@@ -77,31 +70,15 @@ py prepare.py
 | `trips.arrows` | pyarrow `new_stream` | IPC stream, uncompressed | 456 MB |
 | `zones.arrow` | pyarrow | IPC file, 265 rows | 15 KB |
 
-After that, nothing needs the internet. Rehearse the whole of section 3 once.
+After that, nothing needs the internet or Docker. Rehearse the whole of section 2 once.
 
-## 2. Reset (before the demo, and between rehearsals)
+## 2. The demo
+
+One terminal:
 
 ```sh
-cd ~/aq/demo && source env.sh
-docker rm -f aq-flight 2>/dev/null; docker network create aq-demo 2>/dev/null
-flight_up
+cd ~/aq/demo/data && source ../env.sh
 ```
-
-`flight_up` starts the Flight server container and waits for it. It prints:
-
-```
-01:50:39  loaded 2,964,624 trips from /data/trips.arrow in 2.3s
-01:50:39  serving grpc://0.0.0.0:8815: flights 'trips' and 'live' (1 simulated day every 30s)
-```
-
-The live clock starts on the first `flight get live`, not at reset.
-
-## 3. The demo
-
-Open three terminals and run `cd ~/aq/demo/data && source ../env.sh` in each. In terminal 2, run
-`docker logs -f aq-flight` and leave it running: it shows every request the server answers.
-
-### Files from real Arrow writers (terminal 1)
 
 **Start small: the zone lookup table.** With only a file name, `aq` prints every row as JSON.
 
@@ -148,6 +125,15 @@ aq -t 'group_by(.payment) | {payment, trips: count, avg_tip: (mean(.tip_amount) 
 
 Expected: Credit card 2,319,046 trips at $4.17; Cash 439,191 at $0.00.
 
+```sh
+# JFK to Manhattan: what do people pay?
+aq -t 'select(.pickup_zone == "JFK Airport" and .dropoff_borough == "Manhattan") | group_by(.fare_amount) | {fare_amount, trips: count} | sort_by(.trips; desc) | head(3)' trips.arrow
+```
+
+Expected: `70.0` with 69,864 trips, then `-70.0` (677 refunds).
+
+> Say: "JFK to Manhattan is a flat $70 fare, and the data shows it, along with the refunds."
+
 **Real data is dirty.** This gets a laugh, and it shows why you want to look at your data.
 
 ```sh
@@ -176,52 +162,17 @@ All three print `{"trips":145240,"avg_tip":8.86350240980447}`.
 
 > Say: "pyarrow with LZ4, Polars' own Rust writer with ZSTD and string views, and an
 > uncompressed stream. Three different files, the same answer to the last digit. (In rehearsal we
-> also diffed the full 3-million-row output of pyarrow's file against Polars'.) Streams work on
-> stdin too:" `cat trips.arrows | aq length`
+> also diffed the full 3-million-row output of pyarrow's file against Polars'.)"
 
-### Arrow Flight (terminals 1 and 2)
-
-**What is the server offering?**
+**Streams on stdin.** The stream format is what pipes, sockets and Arrow Flight carry, so aq
+reads it from stdin like any Unix filter:
 
 ```sh
-flight ls
+cat trips.arrows | aq length                # 2964624
 ```
 
-```
-trips   2,964,624 rows    455.6 MiB  24 columns
-live            0 rows      0.0 MiB  24 columns
-```
-
-> Say: "Arrow Flight is Arrow's RPC protocol over gRPC. The server sends record batches in the
-> IPC stream format, the same bytes as the `.arrows` file. Our client writes that stream to stdout,
-> so it pipes straight into aq. Terminal 2 shows the server's side."
-
-```sh
-flight get trips | aq length
-flight get trips | aq -t 'select(.pickup_zone == "JFK Airport" and .dropoff_borough == "Manhattan") | group_by(.fare_amount) | {fare_amount, trips: count} | sort_by(.trips; desc) | head(3)'
-```
-
-Expected: `70.0` with 69,864 trips, then `-70.0` (677 refunds). Each command takes 5–6 s, and
-terminal 2 logs `do_get trips -> 2,964,624 rows in 46 batches`.
-
-> Say: "JFK to Manhattan is a flat $70 fare, and the data shows it, along with the refunds.
-> That's 3 million rows over gRPC, straight into aq, without a file in between."
-
-### Live (terminal 3)
-
-The `live` flight replays January in fast-forward: one simulated day every 30 s. Each request
-returns all trips picked up so far.
-
-```sh
-every 3 'flight get live | aq -t "{trips: count, revenue: sum(.total_amount) | round, avg_tip: (mean(.tip_amount) * 100 | round) / 100, clock: (.pickup_at | max)}"'
-```
-
-The counts climb: about 26,000 trips by 04:20 on New Year's morning, then about 58,000 by 16:20.
-Terminal 2 logs each request with the simulated clock. Leave it running while you answer
-questions. `flight rewind` (in terminal 1) restarts the replay at midnight on 1 January.
-
-> Say: "Every 3 seconds: a Flight request, an Arrow stream, a filter, an answer. You can point
-> aq at whatever a service is serving right now and ask it questions, without writing a client."
+> Say: "Anything that writes an Arrow stream to stdout can feed aq: a Flight client, a service,
+> another tool."
 
 **Optional: try the audience's question.** The column names are in `aq --schema -t trips.arrow`.
 
@@ -236,34 +187,24 @@ questions. `flight rewind` (in terminal 1) restarts the replay at midnight on 1 
   Streaming evaluation is on the list.
 - **Parquet?** Not yet. Arrow IPC only; `prepare.py` converts the Parquet download.
 - **Joins?** Not yet, so `prepare.py` adds the zone names for us.
-- **Is the Flight part real Flight?** Yes. The server is pyarrow's `FlightServerBase`, and the
-  client calls `do_get` and re-emits the record batches as an IPC stream (LZ4-compressed, which aq
-  reads). `do_get` works the same way on any Flight server. Flight SQL servers such as Dremio and
-  InfluxDB 3 need a query call first to get the ticket. Authentication would be the client's
-  job.
+- **Does it work with Arrow Flight or other services?** Through a pipe. Flight sends the same
+  IPC stream format as the `.arrows` file, so a client that writes the record batches it
+  receives to stdout (a few lines of pyarrow) pipes straight into aq. aq has no network client
+  of its own.
 - **Does it handle dictionaries, nested data and timestamps?** Yes. Dictionary columns are
   decoded automatically. `.a.b` reaches into structs and `.tags[0]` into lists. Temporal types
   print as ISO 8601 and compare with strings.
 
-## 4. Afterwards
+## 3. Afterwards
 
 ```sh
-docker rm -f aq-flight; docker network rm aq-demo
 # optional: everything the demo downloaded or built
-docker rmi aq-demo-py; rm -rf ~/aq/demo/data ~/aq/demo/.venv
+docker rmi aq-demo-py; rm -rf ~/aq/demo/data
 ```
 
 ## Notes
 
 - The image uses `polars[rtcompat]` because the rehearsal VM has no AVX2. The standard Polars
   build crashes on such CPUs.
-- **Pipes on the rehearsal VM are slow,** about 100 MB/s. The `flight` client therefore sends an
-  LZ4-compressed stream by default (124 MB instead of 456 MB), which made `flight get trips | aq`
-  about 40% faster. Set `FLIGHT_COMPRESSION=none` to compare, or `=zstd`. A laptop with normal
-  pipes should be faster.
-- `every` stands in for `watch`, so it can call the shell functions from `env.sh`. Stop it with
-  Ctrl-C.
-- To fast-forward the live feed, restart the server with a different speed:
-  `docker rm -f aq-flight; LIVE_SPEED=8640 flight_up` (a day every 10 s).
-- The live feed tops out at the full month (about 2.96M rows), when each refresh takes as long as
-  `flight get trips`. Run `flight rewind` before it gets there.
+- Pipes on the rehearsal VM are slow (about 100 MB/s), so `cat trips.arrows | aq length` takes
+  5–6 s there, against 1 s for `aq length trips.arrows`. A laptop with normal pipes is faster.

@@ -19,7 +19,7 @@ To create sample data to play with:
 cargo run --example make_sample -- /tmp/aq-demo
 ```
 
-For a live demo on 3 million real NYC taxi trips, written by pyarrow and Polars and served over Arrow Flight, see [demo/DEMO.md](demo/DEMO.md).
+For a live demo on 3 million real NYC taxi trips written by pyarrow and Polars, see [demo/DEMO.md](demo/DEMO.md).
 
 ## Usage
 
