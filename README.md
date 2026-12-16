@@ -89,6 +89,8 @@ The jq idiom `group_by(.k) | map({k: .[0].k, n: length})` also works.
 
 **Value functions:** `length` (characters in a string, elements in a list), `ascii_downcase`, `ascii_upcase`, `trim`, `ltrim`, `rtrim`, `ltrimstr(s)`, `rtrimstr(s)`, `startswith(s)`, `endswith(s)`, `contains(s)`, `test(re; flags)`, `sub(re; repl; flags)`, `gsub(re; repl)`, `split(sep)`, `join(sep)`, `tostring`, `tonumber`, `floor`, `ceil`, `round`, `abs`, `sqrt`, `type`, `not`.
 
+**Dates and times:** `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday` (0 = Sunday), `dayofyear` on date and timestamp columns: `group_by(.pickup_at | hour)`. Time-zone-aware timestamps give the parts in their own zone. `strftime(fmt)` formats dates, timestamps, and numbers as epoch seconds, as in jq: `.joined | strftime("%d %b %Y")`. `todate` (alias `date`) gives ISO 8601 in UTC. Dates count as midnight.
+
 ## Semantics
 
 - **Nulls:** comparisons follow jq. `null == null` is true, and `null` sorts before every other value, so `select(.age < 30)` *includes* rows where `age` is null. Write `select(.age != null and .age < 30)` to exclude them. Arithmetic on null gives null, and `select` treats null as false.

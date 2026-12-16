@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, Float64Array, Int64Array, ListBuilder, RecordBatch, StringArray, StringBuilder,
-    StructArray,
+    ArrayRef, Date32Array, Float64Array, Int64Array, ListBuilder, RecordBatch, StringArray,
+    StringBuilder, StructArray, TimestampMillisecondArray, TimestampSecondArray,
 };
 use arrow::datatypes::{DataType, Field};
 
@@ -56,8 +56,12 @@ fn people() -> RecordBatch {
 }
 
 fn run_opts(filter: &str, opts: OutputOptions) -> Result<String, String> {
+    run_batch(people(), filter, opts)
+}
+
+fn run_batch(batch: RecordBatch, filter: &str, opts: OutputOptions) -> Result<String, String> {
     let e = parse(filter).map_err(|e| e.to_string())?;
-    let v = eval(&e, Value::from_batch(people())).map_err(|e| format!("{e:#}"))?;
+    let v = eval(&e, Value::from_batch(batch)).map_err(|e| format!("{e:#}"))?;
     let mut out = Vec::new();
     write_value(&v, opts, &mut out).map_err(|e| e.to_string())?;
     Ok(String::from_utf8(out).unwrap())
@@ -251,4 +255,95 @@ fn errors() {
     assert!(run_err("frobnicate").contains("unknown function"));
     assert!(run_err("{x: select(.a)}").contains("top level"));
     assert!(run_err(".name | tonumber").contains("cannot parse"));
+}
+
+/// Dates and timestamps: 2024-01-15 (a Monday) and 2024-03-10 (a Sunday).
+fn times() -> RecordBatch {
+    // 2024-01-15T23:30:00Z and 2024-03-10T08:05:09Z
+    let secs = [1_705_361_400_i64, 1_710_057_909];
+    let day: ArrayRef = Arc::new(Date32Array::from(vec![Some(19737), Some(19792), None]));
+    let utc: ArrayRef = Arc::new(
+        TimestampSecondArray::from(vec![Some(secs[0]), Some(secs[1]), None]).with_timezone("UTC"),
+    );
+    let ny: ArrayRef = Arc::new(
+        TimestampMillisecondArray::from(vec![Some(secs[0] * 1000), Some(secs[1] * 1000), None])
+            .with_timezone("America/New_York"),
+    );
+    let epoch: ArrayRef = Arc::new(Int64Array::from(vec![Some(secs[0]), Some(secs[1]), None]));
+    RecordBatch::try_from_iter([("day", day), ("utc", utc), ("ny", ny), ("epoch", epoch)]).unwrap()
+}
+
+fn run_times(filter: &str) -> String {
+    let compact = OutputOptions {
+        compact: true,
+        ..Default::default()
+    };
+    run_batch(times(), filter, compact)
+        .unwrap_or_else(|e| panic!("{filter}: {e}"))
+        .trim_end()
+        .replace('\n', " ")
+}
+
+#[test]
+fn date_parts() {
+    assert_eq!(run_times(".day | year"), "2024 2024 null");
+    assert_eq!(run_times(".day | month"), "1 3 null");
+    assert_eq!(run_times(".day | weekday"), "1 0 null");
+    assert_eq!(run_times(".day | dayofyear"), "15 70 null");
+    assert_eq!(run_times(".day | hour"), "0 0 null");
+    assert_eq!(run_times(".utc | hour"), "23 8 null");
+    assert_eq!(run_times(".utc | minute"), "30 5 null");
+    assert_eq!(run_times(".utc | second"), "0 9 null");
+    // Time-zone-aware timestamps give the parts in their own zone: EST (-5) in
+    // January, EDT (-4) from 10 March 2024, when daylight saving starts.
+    assert_eq!(run_times(".ny | hour"), "18 4 null");
+    assert_eq!(run_times(".ny | day"), "15 10 null");
+    assert_eq!(
+        run_times("group_by(.utc | weekday) | {wd: (.utc | weekday), n: count}"),
+        r#"{"wd":null,"n":1} {"wd":0,"n":1} {"wd":1,"n":1}"#
+    );
+}
+
+#[test]
+fn strftime_and_todate() {
+    assert_eq!(
+        run_times(r#".utc | strftime("%a %d %b %H:%M")"#),
+        r#""Mon 15 Jan 23:30" "Sun 10 Mar 08:05" null"#
+    );
+    assert_eq!(
+        run_times(r#".day | strftime("%Y/%m/%d %H:%M")"#),
+        r#""2024/01/15 00:00" "2024/03/10 00:00" null"#
+    );
+    // Numbers are seconds since the epoch, as in jq.
+    assert_eq!(
+        run_times(r#".epoch | strftime("%Y-%m-%d %H:%M:%S")"#),
+        r#""2024-01-15 23:30:00" "2024-03-10 08:05:09" null"#
+    );
+    // todate (and its jq alias date) prints the instant in UTC.
+    let iso = r#""2024-01-15T23:30:00Z" "2024-03-10T08:05:09Z" null"#;
+    for f in [
+        ".utc | todate",
+        ".ny | todate",
+        ".epoch | todate",
+        ".utc | date",
+    ] {
+        assert_eq!(run_times(f), iso, "{f}");
+    }
+    assert_eq!(
+        run_times(".day | todate"),
+        r#""2024-01-15T00:00:00Z" "2024-03-10T00:00:00Z" null"#
+    );
+}
+
+#[test]
+fn date_errors() {
+    let err = |f: &str| run_err(f);
+    assert!(err(".name | hour").contains("`hour` expects a date or timestamp, got Utf8"));
+    assert!(err(".name | strftime(\"%Y\")").contains("`strftime` expects"));
+    let bad = run_batch(
+        times(),
+        r#".utc | strftime("%Q")"#,
+        OutputOptions::default(),
+    );
+    assert!(bad.unwrap_err().contains("invalid strftime format"));
 }
