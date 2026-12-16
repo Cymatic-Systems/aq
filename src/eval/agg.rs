@@ -68,6 +68,7 @@ pub fn contains_agg(e: &Expr, dot_is_table: bool) -> bool {
         }
         Expr::Binary(_, a, b) | Expr::Comma(a, b) => rec(a) || rec(b),
         Expr::Object(fields) => fields.iter().any(|(_, v)| rec(v)),
+        Expr::Interp(parts) => parts.iter().any(rec),
         Expr::If(c, t, f) => rec(c) || rec(t) || f.as_deref().is_some_and(rec),
         Expr::Identity | Expr::Literal(_) | Expr::Const(_) => false,
     }
@@ -128,6 +129,7 @@ pub fn rewrite(e: &Expr, dot: &ArrayRef, dot_is_table: bool) -> Result<Expr> {
                 .map(|(k, v)| Ok((k.clone(), rec(v)?)))
                 .collect::<Result<_>>()?,
         ),
+        Expr::Interp(parts) => Expr::Interp(parts.iter().map(rec).collect::<Result<_>>()?),
         Expr::If(c, t, f) => Expr::If(bx(c)?, bx(t)?, f.as_deref().map(bx).transpose()?),
         Expr::Identity | Expr::Literal(_) | Expr::Const(_) => e.clone(),
     })

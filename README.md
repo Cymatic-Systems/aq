@@ -56,7 +56,7 @@ The input is a **table**, which behaves like jq's array of row objects. `aq` app
 
 **Paths:** `.`, `.col`, `."col with spaces"`, `.["col"]`, `.a.b` (struct fields), `.tags[0]` / `.tags[-1]` (list elements), `.[n]` (the nth row), `.[a:b]` (a slice of rows), `.[]` (on a table: the rows; on a list column: the flattened elements).
 
-**Literals and operators:** numbers, `"strings"`, `true`, `false`, `null`; `+ - * / %` (`+` also joins strings, and `/` always returns a float, as in jq); `== != < <= > >=`; `and`, `or`, `not`; `a // b` (alternative); `if c then a elif d then b else e end`; `|`; parentheses.
+**Literals and operators:** numbers, `"strings"` (with jq interpolation: `"\(.name) is \(.age)"`; values convert as with `tostring`, `null` as `"null"`), `true`, `false`, `null`; `+ - * / %` (`+` also joins strings, and `/` always returns a float, as in jq); `== != < <= > >=`; `and`, `or`, `not`; `a // b` (alternative); `if c then a elif d then b else e end`; `|`; parentheses.
 
 **Table operations:**
 
@@ -88,7 +88,7 @@ The input is a **table**, which behaves like jq's array of row objects. `aq` app
 
 The jq idiom `group_by(.k) | map({k: .[0].k, n: length})` also works.
 
-**Value functions:** `length` (characters in a string, elements in a list), `ascii_downcase`, `ascii_upcase`, `trim`, `ltrim`, `rtrim`, `ltrimstr(s)`, `rtrimstr(s)`, `startswith(s)`, `endswith(s)`, `contains(s)`, `test(re; flags)`, `sub(re; repl; flags)`, `gsub(re; repl)`, `split(sep)`, `join(sep)`, `tostring`, `tonumber`, `floor`, `ceil`, `round`, `abs`, `sqrt`, `type`, `not`, `has(key)` (a field of an object, or an index of an array).
+**Value functions:** `length` (characters in a string, elements in a list), `ascii_downcase`, `ascii_upcase`, `trim`, `ltrim`, `rtrim`, `ltrimstr(s)`, `rtrimstr(s)`, `startswith(s)`, `endswith(s)`, `contains(s)`, `test(re; flags)`, `sub(re; repl; flags)`, `gsub(re; repl)`, `split(sep)`, `join(sep)`, `tostring` (objects and arrays as JSON), `tonumber`, `floor`, `ceil`, `round`, `abs`, `sqrt`, `type`, `not`, `has(key)` (a field of an object, or an index of an array).
 
 **Dates and times:** `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday` (0 = Sunday), `dayofyear` on date and timestamp columns: `group_by(.pickup_at | hour)`. Time-zone-aware timestamps give the parts in their own zone. `strftime(fmt)` formats dates, timestamps, and numbers as epoch seconds, as in jq: `.joined | strftime("%d %b %Y")`. `todate` (alias `date`) gives ISO 8601 in UTC. Dates count as midnight.
 

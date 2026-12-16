@@ -12,6 +12,8 @@ pub enum Tok {
     Int(i64),
     Float(f64),
     Str(String),
+    /// A string with interpolations: `"a \(.x) b"`.
+    Template(Vec<TemplatePart>),
     Pipe,
     Comma,
     Semi,
@@ -47,6 +49,7 @@ impl Tok {
             Tok::Int(i) => format!("`{i}`"),
             Tok::Float(f) => format!("`{f}`"),
             Tok::Str(s) => format!("{s:?}"),
+            Tok::Template(_) => "string".into(),
             Tok::Pipe => "`|`".into(),
             Tok::Comma => "`,`".into(),
             Tok::Semi => "`;`".into(),
@@ -74,7 +77,15 @@ impl Tok {
     }
 }
 
-#[derive(Debug, Clone)]
+/// A piece of an interpolated string: literal text, or the tokens of an
+/// embedded `\(...)` expression (ending with `Eof`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplatePart {
+    Str(String),
+    Expr(Vec<Token>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Token {
     pub tok: Tok,
     /// Byte offset of the token start in the source.
@@ -90,13 +101,32 @@ fn is_ident_char(c: u8) -> bool {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
+    Ok(lex_tokens(src, 0, false)?.0)
+}
+
+/// Tokenize from `i`. With `nested` (inside `"\(...)"`), stop at the `)`
+/// that closes the interpolation and return the position after it.
+fn lex_tokens(src: &str, mut i: usize, nested: bool) -> Result<(Vec<Token>, usize), ParseError> {
     let bytes = src.as_bytes();
-    let mut i = 0;
+    let open = i;
+    let mut depth = 0usize;
     let mut out = Vec::new();
 
     while i < bytes.len() {
         let c = bytes[i];
         let start = i;
+        if nested && c == b')' && depth == 0 {
+            out.push(Token {
+                tok: Tok::Eof,
+                pos: start,
+            });
+            return Ok((out, i + 1));
+        }
+        match c {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
         if c.is_ascii_whitespace() {
             i += 1;
             continue;
@@ -117,9 +147,17 @@ pub fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
                 }
                 Tok::Field(src[s..i].to_string())
             } else if i < bytes.len() && bytes[i] == b'"' {
-                let (s, next) = lex_string(src, i)?;
+                let (t, next) = lex_string(src, i)?;
                 i = next;
-                Tok::Field(s)
+                match t {
+                    Tok::Str(s) => Tok::Field(s),
+                    _ => {
+                        return Err(ParseError::new(
+                            "string interpolation is not allowed in a field name",
+                            start,
+                        ));
+                    }
+                }
             } else {
                 Tok::Dot
             }
@@ -131,9 +169,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
         } else if c.is_ascii_digit() {
             lex_number(src, &mut i)?
         } else if c == b'"' {
-            let (s, next) = lex_string(src, i)?;
+            let (t, next) = lex_string(src, i)?;
             i = next;
-            Tok::Str(s)
+            t
         } else if two(b'/', b'/') {
             i += 2;
             Tok::Alt
@@ -186,11 +224,18 @@ pub fn lex(src: &str) -> Result<Vec<Token>, ParseError> {
         };
         out.push(Token { tok, pos: start });
     }
+    if nested {
+        // `open` is just after `\(`; point at the backslash.
+        return Err(ParseError::new(
+            "unclosed `\\(` in string",
+            open.saturating_sub(2),
+        ));
+    }
     out.push(Token {
         tok: Tok::Eof,
         pos: src.len(),
     });
-    Ok(out)
+    Ok((out, i))
 }
 
 fn lex_number(src: &str, i: &mut usize) -> Result<Tok, ParseError> {
@@ -238,17 +283,32 @@ fn lex_number(src: &str, i: &mut usize) -> Result<Tok, ParseError> {
 
 /// Lex a string literal starting at the opening quote at `start`. Returns the
 /// decoded string and the byte offset after the closing quote.
-fn lex_string(src: &str, start: usize) -> Result<(String, usize), ParseError> {
+/// Lex a string literal starting at the opening quote. Returns `Tok::Str`,
+/// or `Tok::Template` when it contains `\(...)` interpolations.
+fn lex_string(src: &str, start: usize) -> Result<(Tok, usize), ParseError> {
+    let mut parts = Vec::new();
     let mut out = String::new();
-    let mut chars = src[start + 1..].char_indices();
-    while let Some((off, c)) = chars.next() {
-        let pos = start + 1 + off;
+    let mut i = start + 1;
+    while let Some(c) = src[i..].chars().next() {
+        let pos = i;
+        i += c.len_utf8();
         match c {
-            '"' => return Ok((out, pos + 1)),
+            '"' => {
+                let tok = if parts.is_empty() {
+                    Tok::Str(out)
+                } else {
+                    if !out.is_empty() {
+                        parts.push(TemplatePart::Str(out));
+                    }
+                    Tok::Template(parts)
+                };
+                return Ok((tok, i));
+            }
             '\\' => {
-                let Some((_, e)) = chars.next() else {
+                let Some(e) = src[i..].chars().next() else {
                     break;
                 };
+                i += e.len_utf8();
                 match e {
                     '"' => out.push('"'),
                     '\\' => out.push('\\'),
@@ -259,30 +319,26 @@ fn lex_string(src: &str, start: usize) -> Result<(String, usize), ParseError> {
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
                     'u' => {
-                        let read_hex = |chars: &mut std::str::CharIndices| {
-                            let mut v = 0u32;
-                            for _ in 0..4 {
-                                let d = chars
-                                    .next()
-                                    .and_then(|(_, h)| h.to_digit(16))
-                                    .ok_or_else(|| ParseError::new("invalid \\u escape", pos))?;
-                                v = v * 16 + d;
-                            }
+                        let read_hex = |i: &mut usize| {
+                            let v = src
+                                .get(*i..*i + 4)
+                                .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+                                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                .ok_or_else(|| ParseError::new("invalid \\u escape", pos))?;
+                            *i += 4;
                             Ok::<u32, ParseError>(v)
                         };
-                        let hi = read_hex(&mut chars)?;
+                        let hi = read_hex(&mut i)?;
                         let code = if (0xD800..0xDC00).contains(&hi) {
                             // Surrogate pair: expect \uDC00-\uDFFF next.
-                            let rest = chars.as_str();
-                            if !rest.starts_with("\\u") {
+                            if !src[i..].starts_with("\\u") {
                                 return Err(ParseError::new(
                                     "unpaired surrogate in \\u escape",
                                     pos,
                                 ));
                             }
-                            chars.next();
-                            chars.next();
-                            let lo = read_hex(&mut chars)?;
+                            i += 2;
+                            let lo = read_hex(&mut i)?;
                             if !(0xDC00..0xE000).contains(&lo) {
                                 return Err(ParseError::new("invalid surrogate pair", pos));
                             }
@@ -296,10 +352,15 @@ fn lex_string(src: &str, start: usize) -> Result<(String, usize), ParseError> {
                         );
                     }
                     '(' => {
-                        return Err(ParseError::new(
-                            "string interpolation `\\(...)` is not supported",
-                            pos,
-                        ));
+                        if !out.is_empty() {
+                            parts.push(TemplatePart::Str(std::mem::take(&mut out)));
+                        }
+                        let (toks, next) = lex_tokens(src, i, true)?;
+                        if toks.len() == 1 {
+                            return Err(ParseError::new("empty `\\()` in string", pos));
+                        }
+                        parts.push(TemplatePart::Expr(toks));
+                        i = next;
                     }
                     other => {
                         return Err(ParseError::new(format!("invalid escape `\\{other}`"), pos));
@@ -367,7 +428,39 @@ mod tests {
     fn errors() {
         assert!(lex("\"abc").is_err());
         assert!(lex(".a = 1").is_err());
-        assert!(lex("\"\\(x)\"").is_err());
         assert_eq!(lex("  @").unwrap_err().pos, 2);
+        // interpolation: unclosed, empty, in a field name
+        assert!(lex(r#""a \(.x"#).unwrap_err().msg.contains("unclosed"));
+        assert!(lex(r#""\()""#).unwrap_err().msg.contains("empty"));
+        assert!(lex(r#"."a\(.x)""#).unwrap_err().msg.contains("field name"));
+    }
+
+    #[test]
+    fn templates() {
+        let t = |src: &str| match lex(src).unwrap().remove(0).tok {
+            Tok::Template(parts) => parts
+                .into_iter()
+                .map(|p| match p {
+                    TemplatePart::Str(s) => format!("{s:?}"),
+                    TemplatePart::Expr(ts) => {
+                        let ts: Vec<_> = ts.into_iter().map(|t| t.tok.describe()).collect();
+                        format!("[{}]", ts.join(" "))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            other => panic!("not a template: {other:?}"),
+        };
+        assert_eq!(t(r#""a \(.x) b""#), r#""a " [`.x` end of input] " b""#);
+        // nested parentheses and strings, adjacent interpolations
+        assert_eq!(
+            t(r#""\((.x)|f("\(.y)"))\(1)""#),
+            r#"[`(` `.x` `)` `|` `f` `(` string `)` end of input] [`1` end of input]"#
+        );
+        // a plain string stays a plain string
+        assert_eq!(
+            toks(r#""no \\(interp)""#),
+            vec![Tok::Str("no \\(interp)".into()), Tok::Eof]
+        );
     }
 }

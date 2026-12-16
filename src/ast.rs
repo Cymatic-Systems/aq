@@ -54,6 +54,9 @@ pub enum Expr {
     If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
     /// `name` or `name(arg; arg; ...)`
     Call(String, Vec<Expr>),
+    /// `"text \(expr) text"`: the parts are joined as strings (literal text
+    /// parts are `Literal(Str)`; other values are converted as by `tostring`).
+    Interp(Vec<Expr>),
     /// A pre-computed length-1 value. Never produced by the parser; the
     /// evaluator substitutes aggregate results with this.
     Const(ArrayRef),

@@ -405,3 +405,31 @@ fn has_key_or_index() {
     assert!(run_err(".address | has(0)").contains("needs a string key"));
     assert!(run_err(r#".name | has("x")"#).contains("expects an object or an array"));
 }
+
+#[test]
+fn string_interpolation() {
+    assert_eq!(
+        run(r#"head(2) | "\(.name) is \(.age)""#),
+        "\"alice is 34\"\n\"bob is 28\""
+    );
+    // null, numbers, lists and objects as in jq's tostring
+    assert_eq!(
+        run(r#".[3] | "\(.name)|\(.age)|\(.score)|\(.tags)|\(.address)""#),
+        r#""dave|null|4.0|[\"a\"]|{\"city\":\"Paris\"}""#
+    );
+    // nested, aggregates, constant
+    assert_eq!(run(r#"first | "<\("[\(.name)]")>""#), r#""<[alice]>""#);
+    assert_eq!(
+        run(r#""\(count) rows, \(count(.age)) ages""#),
+        r#""5 rows, 4 ages""#
+    );
+    assert_eq!(run(r#""\(1 + 1)" | head(1)"#), r#""2""#);
+    // per group, and inside select
+    assert_eq!(
+        run(r#"group_by(.country) | "\(.country)=\(count)""#),
+        "\"FR=1\"\n\"IE=2\"\n\"US=2\""
+    );
+    assert_eq!(run(r#"select("\(.age)" == "null") | .name"#), "\"dave\"");
+    // tostring on nested values gives JSON
+    assert_eq!(run(".tags | tostring | head(1)"), r#""[\"a\",\"b\"]""#);
+}

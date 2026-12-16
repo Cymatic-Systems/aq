@@ -164,6 +164,24 @@ pub fn eval_col(e: &Expr, dot: &ArrayRef) -> Result<Col> {
             let s = StructArray::try_new_with_length(schema_fields, arrays, None, n)?;
             Ok(Col::wrap(all_scalar, Arc::new(s)))
         }
+        Expr::Interp(parts) => {
+            let cols = parts
+                .iter()
+                .map(|p| eval_col(p, dot))
+                .collect::<Result<Vec<_>>>()?;
+            let all_scalar = cols.iter().all(Col::is_scalar);
+            let n = if all_scalar { 1 } else { dot.len() };
+            let mut acc: Option<StringArray> = None;
+            for c in cols {
+                let text = interp_text(&c.into_array(n)?)?;
+                acc = Some(match acc {
+                    None => text,
+                    Some(a) => concat_elements::concat_elements_utf8(&a, &text)?,
+                });
+            }
+            let out = acc.unwrap_or_else(|| StringArray::from(vec![""]));
+            Ok(Col::wrap(all_scalar, Arc::new(out)))
+        }
         Expr::If(c, t, f) => {
             let cond = eval_col(c, dot)?;
             let otherwise = |dot: &ArrayRef| match f {
@@ -993,10 +1011,41 @@ fn join(a: &ArrayRef, sep: &str) -> Result<ArrayRef> {
     Ok(Arc::new(out))
 }
 
+/// Objects and arrays as compact JSON, other values as `tostring` gives
+/// them (strings unquoted). Nulls stay null.
+fn json_text(a: &ArrayRef) -> Result<StringArray> {
+    Ok(crate::output::to_json(a)?
+        .into_iter()
+        .map(|j| match j {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s),
+            j => Some(j.to_string()),
+        })
+        .collect())
+}
+
+fn is_nested(dt: &DataType) -> bool {
+    matches!(json_type(dt), "array" | "object")
+}
+
+/// A value inside `"\(...)"`, as in jq: strings as they are, `null` as
+/// "null", everything else as `tostring`.
+fn interp_text(a: &ArrayRef) -> Result<StringArray> {
+    let s = tostring(a)?;
+    let s = cast(s.as_ref(), &DataType::Utf8)?;
+    Ok(s.as_string::<i32>()
+        .iter()
+        .map(|v| Some(v.unwrap_or("null")))
+        .collect())
+}
+
 fn tostring(a: &ArrayRef) -> Result<ArrayRef> {
     let a = norm(a)?;
     if a.data_type() == &DataType::Utf8 {
         return Ok(a);
+    }
+    if is_nested(a.data_type()) {
+        return Ok(Arc::new(json_text(&a)?));
     }
     if (a.data_type().is_primitive() || a.data_type() == &DataType::Boolean)
         && let Ok(s) = cast(a.as_ref(), &DataType::Utf8)

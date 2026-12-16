@@ -14,7 +14,7 @@
 
 use crate::ast::{BinOp, Expr, Lit};
 use crate::error::ParseError;
-use crate::lexer::{Tok, Token, lex};
+use crate::lexer::{TemplatePart, Tok, Token, lex};
 
 const KEYWORDS: &[&str] = &["and", "or", "if", "then", "elif", "else", "end"];
 
@@ -285,6 +285,24 @@ impl Parser {
                 self.bump();
                 Ok(Expr::Literal(Lit::Str(s)))
             }
+            Tok::Template(parts) => {
+                self.bump();
+                let parts = parts
+                    .into_iter()
+                    .map(|part| match part {
+                        TemplatePart::Str(s) => Ok(Expr::Literal(Lit::Str(s))),
+                        TemplatePart::Expr(toks) => {
+                            let mut sub = Parser { toks, pos: 0 };
+                            let e = sub.parse_pipe(true)?;
+                            match sub.peek() {
+                                Tok::Eof => Ok(e),
+                                t => Err(sub.err(format!("unexpected {}", t.describe()))),
+                            }
+                        }
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(Expr::Interp(parts))
+            }
             Tok::LParen => {
                 self.bump();
                 let e = self.parse_pipe(true)?;
@@ -465,5 +483,19 @@ mod tests {
         assert!(parse("[.a]").is_err());
         assert!(parse(".a )").is_err());
         assert!(parse("if .a then 1").is_err());
+    }
+
+    #[test]
+    fn interpolation() {
+        assert_eq!(
+            p(r#""n=\(.a + 1)!""#),
+            r#"Interp([Literal(Str("n=")), Binary(Add, Field(Identity, "a"), Literal(Int(1))), Literal(Str("!"))])"#
+        );
+        assert!(
+            parse(r#""\(.a 1)""#)
+                .unwrap_err()
+                .msg
+                .contains("unexpected `1`")
+        );
     }
 }
