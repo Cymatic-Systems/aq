@@ -9,7 +9,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field};
 
 use super::{Value, eval};
-use crate::output::{OutputOptions, write_value};
+use crate::output::{Format, OutputOptions, write_value};
 use crate::parser::parse;
 
 fn people() -> RecordBatch {
@@ -238,7 +238,7 @@ fn raw_and_slurp() {
 #[test]
 fn table_output() {
     let t = OutputOptions {
-        table: true,
+        format: Format::Table,
         ..Default::default()
     };
     let out = run_opts("{name, age} | head(2)", t).unwrap();

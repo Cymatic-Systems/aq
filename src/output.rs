@@ -9,27 +9,40 @@ use arrow::compute::{cast, take};
 use arrow::datatypes::*;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow::util::pretty::pretty_format_batches;
+use serde::Serialize;
+use serde_json::ser::{CompactFormatter, PrettyFormatter, Serializer};
 use serde_json::{Map, Value as J};
 
+use crate::color::ColorFormatter;
 use crate::eval::Value;
+
+/// What to write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Format {
+    #[default]
+    Json,
+    /// Pretty ASCII table.
+    Table,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OutputOptions {
+    pub format: Format,
     /// One JSON value per line.
     pub compact: bool,
     /// Print strings without quotes.
     pub raw: bool,
-    /// Pretty ASCII table instead of JSON.
-    pub table: bool,
     /// Collect all rows into a single JSON array.
     pub slurp: bool,
+    /// Colour JSON output, as jq does on a terminal.
+    pub color: bool,
 }
 
 /// Rows are converted to JSON in chunks to bound memory use.
 const CHUNK: usize = 8192;
 
 pub fn write_value(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result<()> {
-    if opts.table {
+    if opts.format == Format::Table {
         return write_table(v, opts, w);
     }
     match v {
@@ -69,6 +82,18 @@ pub fn write_value(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result
 fn write_json(j: &J, opts: OutputOptions, w: &mut impl Write) -> Result<()> {
     match j {
         J::String(s) if opts.raw => w.write_all(s.as_bytes())?,
+        _ if opts.color && opts.compact => {
+            j.serialize(&mut Serializer::with_formatter(
+                &mut *w,
+                ColorFormatter::new(CompactFormatter),
+            ))?;
+        }
+        _ if opts.color => {
+            j.serialize(&mut Serializer::with_formatter(
+                &mut *w,
+                ColorFormatter::new(PrettyFormatter::new()),
+            ))?;
+        }
         _ if opts.compact => serde_json::to_writer(&mut *w, j)?,
         _ => serde_json::to_writer_pretty(&mut *w, j)?,
     }

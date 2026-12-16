@@ -33,6 +33,7 @@ aq [OPTIONS] [FILTER] [FILE...]
 | `-r`, `--raw-output` | print strings without quotes |
 | `-t`, `--table` | pretty ASCII table |
 | `-s`, `--slurp` | print all results as one JSON array |
+| `-C`, `--color-output` / `-M`, `--monochrome-output` | colour JSON output, or don't (default: colour on a terminal unless `NO_COLOR` is set) |
 | `--schema` | same as the `schema` filter |
 
 - The filter defaults to `.`. If the only argument names an existing file, `aq` treats it as the input (`aq data.arrow` is the same as `aq . data.arrow`).
@@ -105,4 +106,3 @@ The jq idiom `group_by(.k) | map({k: .[0].k, n: length})` also works.
 - Arrow IPC or CSV output.
 - Comma (multiple outputs) and array construction `[...]`.
 - Variables, `reduce`, and user-defined functions.
-- Colored output.

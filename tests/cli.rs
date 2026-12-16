@@ -268,3 +268,30 @@ fn mismatched_schemas_are_rejected() {
         .code(5)
         .stderr(predicate::str::contains("does not match"));
 }
+
+#[test]
+fn color_flags() {
+    let f = fixture();
+    let run = |flags: &[&str]| {
+        let mut args = vec!["-c", "first | {name, age}"];
+        args.extend_from_slice(flags);
+        stdout_of(&args, &f.file)
+    };
+    // not a terminal: plain by default
+    assert_eq!(run(&[]), "{\"name\":\"Alice\",\"age\":34}\n");
+    let colored = run(&["-C"]);
+    assert!(colored.contains("\x1b[34;1m\"name\"\x1b[0m"), "{colored:?}");
+    assert!(
+        colored.contains("\x1b[0;32m\"Alice\"\x1b[0m"),
+        "{colored:?}"
+    );
+    assert!(colored.contains("\x1b[0;39m34\x1b[0m"), "{colored:?}");
+    // the last of -C / -M wins
+    assert_eq!(run(&["-C", "-M"]), run(&[]));
+    assert_eq!(run(&["-M", "-C"]), colored);
+    // raw strings are never coloured
+    assert_eq!(
+        stdout_of(&["-C", "-r", ".name | head(1)"], &f.file),
+        "Alice\n"
+    );
+}

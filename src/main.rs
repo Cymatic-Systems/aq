@@ -1,6 +1,7 @@
 //! aq: a jq-like query tool for Apache Arrow IPC files and streams.
 
 mod ast;
+mod color;
 mod error;
 mod eval;
 mod input;
@@ -8,13 +9,13 @@ mod lexer;
 mod output;
 mod parser;
 
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::output::OutputOptions;
+use crate::output::{Format, OutputOptions};
 
 const EXIT_COMPILE: u8 = 3;
 const EXIT_RUNTIME: u8 = 5;
@@ -54,6 +55,14 @@ struct Cli {
     #[arg(short, long)]
     slurp: bool,
 
+    /// Colour JSON output (the default when stdout is a terminal and NO_COLOR is unset)
+    #[arg(short = 'C', long, overrides_with = "monochrome_output")]
+    color_output: bool,
+
+    /// Never colour output
+    #[arg(short = 'M', long, overrides_with = "color_output")]
+    monochrome_output: bool,
+
     /// Print the input schema (shortcut for the `schema` filter)
     #[arg(long)]
     schema: bool,
@@ -87,11 +96,23 @@ fn main() -> ExitCode {
         }
     };
 
+    let color = if cli.color_output {
+        true
+    } else if cli.monochrome_output {
+        false
+    } else {
+        std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+    };
     let opts = OutputOptions {
+        format: if cli.table {
+            Format::Table
+        } else {
+            Format::Json
+        },
         compact: cli.compact,
         raw: cli.raw_output,
-        table: cli.table,
         slurp: cli.slurp,
+        color,
     };
 
     match run(&filter, &files, opts) {
