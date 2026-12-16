@@ -347,3 +347,61 @@ fn date_errors() {
     );
     assert!(bad.unwrap_err().contains("invalid strftime format"));
 }
+
+#[test]
+fn min_by_max_by() {
+    // ages: alice 34, bob 28, carol 45, dave null, (no name) 28
+    assert_eq!(run("max_by(.age) | .name"), "\"carol\"");
+    // null is the smallest value, as in jq
+    assert_eq!(run("min_by(.age) | .name"), "\"dave\"");
+    // ties: min_by takes the first, max_by the last
+    assert_eq!(run("select(.age == 28) | min_by(.age) | .name"), "\"bob\"");
+    assert_eq!(run("select(.age == 28) | max_by(.age) | .name"), "null");
+    assert_eq!(run(".score | max_by(.)"), "4.0");
+    assert_eq!(run("select(.age > 99) | max_by(.age)"), "null");
+    assert_eq!(
+        run("group_by(.country) | map(max_by(.score) | {country, score})"),
+        r#"{"country":"FR","score":4.0}
+{"country":"IE","score":3.5}
+{"country":"US","score":2.0}"#
+    );
+}
+
+#[test]
+fn any_all() {
+    assert_eq!(
+        run("{a: any(.age > 40), b: all(.age > 20)}"),
+        r#"{"a":true,"b":false}"#
+    );
+    // null counts as false
+    assert_eq!(run(".age | {a: all, b: any}"), r#"{"a":false,"b":true}"#);
+    // over no rows: any is false, all is true
+    assert_eq!(
+        run("select(.age > 99) | {a: any(.age), b: all(.age)}"),
+        r#"{"a":false,"b":true}"#
+    );
+    // broadcast in select, and per group
+    assert_eq!(run("select(any(.age > 40)) | length"), "5");
+    assert_eq!(
+        run("group_by(.country) | {country, old: any(.age > 40)}"),
+        r#"{"country":"FR","old":false}
+{"country":"IE","old":true}
+{"country":"US","old":false}"#
+    );
+}
+
+#[test]
+fn has_key_or_index() {
+    assert_eq!(
+        run(r#"first | {a: has("tags"), b: has("nope")}"#),
+        r#"{"a":true,"b":false}"#
+    );
+    assert_eq!(run(r#".address | has("city") | head(1)"#), "true");
+    // tags: [a b], [], [c], [a], []
+    assert_eq!(run(".tags | has(0)"), "true\nfalse\ntrue\ntrue\nfalse");
+    assert_eq!(run(".tags | has(1)"), "true\nfalse\nfalse\nfalse\nfalse");
+    assert_eq!(run(".tags | has(-1)"), "false\nfalse\nfalse\nfalse\nfalse");
+    assert!(run_err(r#".tags | has("x")"#).contains("needs an integer index"));
+    assert!(run_err(".address | has(0)").contains("needs a string key"));
+    assert!(run_err(r#".name | has("x")"#).contains("expects an object or an array"));
+}

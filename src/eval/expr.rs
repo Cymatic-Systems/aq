@@ -774,6 +774,10 @@ fn call(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<Col> {
                 .collect();
             Ok(Col::Array(Arc::new(out)))
         }
+        "has" => {
+            arity(name, args, &[1])?;
+            has(dot, &const_value(&args[0])?)
+        }
         "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "dayofyear" => {
             arity(name, args, &[0])?;
             this().map(|a| date_part_fn(a, name))
@@ -795,6 +799,27 @@ fn call(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<Col> {
             "`{name}` operates on whole tables and can only be used at the top level of a pipeline"
         ),
         _ => bail!("unknown function `{name}/{}`", args.len()),
+    }
+}
+
+/// `has(key)`: whether an object (struct) has a field, or an array (list)
+/// has an element at an index, as in jq.
+fn has(dot: &ArrayRef, key: &Lit) -> Result<Col> {
+    let a = norm(dot)?;
+    match (a.data_type(), key) {
+        (DataType::Struct(fields), Lit::Str(k)) => {
+            let found = fields.iter().any(|f| f.name() == k);
+            Ok(Col::Scalar(Arc::new(BooleanArray::from(vec![found]))))
+        }
+        (DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..), Lit::Int(i)) => {
+            let lens = length(&a)?;
+            let lens = lens.as_primitive::<Int64Type>();
+            let out: BooleanArray = lens.iter().map(|n| n.map(|n| *i >= 0 && *i < n)).collect();
+            Ok(Col::Array(Arc::new(out)))
+        }
+        (DataType::Struct(_), _) => bail!("`has` on an object needs a string key"),
+        (dt, _) if json_type(dt) == "array" => bail!("`has` on an array needs an integer index"),
+        (dt, _) => bail!("`has` expects an object or an array, got {dt}"),
     }
 }
 

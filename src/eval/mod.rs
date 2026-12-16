@@ -76,6 +76,8 @@ const TABLE_OPS: &[&str] = &[
     "group_by",
     "unique_by",
     "unique",
+    "min_by",
+    "max_by",
     "head",
     "limit",
     "tail",
@@ -298,6 +300,18 @@ fn table_op(name: &str, args: &[Expr], v: Value, force_agg: bool) -> Result<Valu
                 .collect::<Vec<_>>()
                 .into();
             take_rows(&v, &rows, &firsts)
+        }
+        "min_by" | "max_by" => {
+            // As in jq: the first row with the smallest key, or the last row
+            // with the largest (null is the smallest value).
+            arity(name, args, &[1])?;
+            if n == 0 {
+                return Ok(Value::Json(serde_json::Value::Null));
+            }
+            let keys = eval_keys(&args[0], &rows, is_table)?;
+            let order = sort_indices(&keys, false)?;
+            let i = order.value(if name == "min_by" { 0 } else { n - 1 });
+            Ok(v.with_rows(rows.slice(i as usize, 1)))
         }
         "head" | "limit" => {
             arity(name, args, &[if name == "head" { 0 } else { 1 }, 1, 2])?;

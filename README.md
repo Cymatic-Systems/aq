@@ -67,13 +67,14 @@ The input is a **table**, which behaves like jq's array of row objects. `aq` app
 | `sort_by(.a, .b)`, `sort_by(.a; desc)`, `sort` | stable sort, nulls first |
 | `group_by(.k, ...)` | group rows, ordered by key |
 | `unique_by(.k)`, `unique` | first row for each distinct key |
+| `min_by(f)`, `max_by(f)` | the row with the smallest / largest `f` (first / last on ties, as in jq) |
 | `head(n)`, `limit(n)`, `limit(n; f)`, `tail(n)` | first or last `n` rows |
 | `first`, `last`, `first(f)`, `last(f)`, `reverse` | |
 | `length` | number of rows |
 | `keys` (sorted), `keys_unsorted`, `columns` (schema order) | column names, as a JSON array |
 | `schema` | a table of `name`, `type`, `nullable` |
 
-**Aggregates:** `count`, `count(f)` (non-null values), `sum(f)`, `min(f)`, `max(f)`, `mean(f)` / `avg(f)`, `count_distinct(f)`. On a column, the argument can be left out: `.age | max`.
+**Aggregates:** `count`, `count(f)` (non-null values), `sum(f)`, `min(f)`, `max(f)`, `mean(f)` / `avg(f)`, `count_distinct(f)`, `any(f)`, `all(f)` (jq truthiness; over no rows `any` is false and `all` is true). On a column, the argument can be left out: `.age | max`.
 
 - An expression that contains an aggregate is evaluated **once**: `{n: count, total: sum(.x)}` returns a single row. Any plain paths in it take the value from the first row.
 - Inside `select` and `sort_by`, and with `map`, aggregates are broadcast to every row instead: `select(.score > mean(.score))`.
@@ -87,7 +88,7 @@ The input is a **table**, which behaves like jq's array of row objects. `aq` app
 
 The jq idiom `group_by(.k) | map({k: .[0].k, n: length})` also works.
 
-**Value functions:** `length` (characters in a string, elements in a list), `ascii_downcase`, `ascii_upcase`, `trim`, `ltrim`, `rtrim`, `ltrimstr(s)`, `rtrimstr(s)`, `startswith(s)`, `endswith(s)`, `contains(s)`, `test(re; flags)`, `sub(re; repl; flags)`, `gsub(re; repl)`, `split(sep)`, `join(sep)`, `tostring`, `tonumber`, `floor`, `ceil`, `round`, `abs`, `sqrt`, `type`, `not`.
+**Value functions:** `length` (characters in a string, elements in a list), `ascii_downcase`, `ascii_upcase`, `trim`, `ltrim`, `rtrim`, `ltrimstr(s)`, `rtrimstr(s)`, `startswith(s)`, `endswith(s)`, `contains(s)`, `test(re; flags)`, `sub(re; repl; flags)`, `gsub(re; repl)`, `split(sep)`, `join(sep)`, `tostring`, `tonumber`, `floor`, `ceil`, `round`, `abs`, `sqrt`, `type`, `not`, `has(key)` (a field of an object, or an index of an array).
 
 **Dates and times:** `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday` (0 = Sunday), `dayofyear` on date and timestamp columns: `group_by(.pickup_at | hour)`. Time-zone-aware timestamps give the parts in their own zone. `strftime(fmt)` formats dates, timestamps, and numbers as epoch seconds, as in jq: `.joined | strftime("%d %b %Y")`. `todate` (alias `date`) gives ISO 8601 in UTC. Dates count as midnight.
 
