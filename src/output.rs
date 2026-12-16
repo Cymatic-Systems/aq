@@ -4,9 +4,12 @@ use std::io::Write;
 use std::sync::Arc;
 
 use anyhow::Result;
-use arrow::array::{Array, ArrayRef, AsArray, GenericListArray, OffsetSizeTrait, RecordBatch};
+use arrow::array::{
+    Array, ArrayRef, AsArray, GenericListArray, OffsetSizeTrait, RecordBatch, RecordBatchOptions,
+};
 use arrow::compute::{cast, take};
 use arrow::datatypes::*;
+use arrow::ipc::writer::StreamWriter;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow::util::pretty::pretty_format_batches;
 use serde::Serialize;
@@ -27,6 +30,8 @@ pub enum Format {
     Csv,
     /// Tab-separated values with a header row (escaped as jq's `@tsv`).
     Tsv,
+    /// An Arrow IPC stream.
+    Arrow,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -49,6 +54,7 @@ pub fn write_value(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result
     match opts.format {
         Format::Table => return write_table(v, opts, w),
         Format::Csv | Format::Tsv => return write_delimited(v, opts.format == Format::Tsv, w),
+        Format::Arrow => return write_arrow(v, w),
         Format::Json => {}
     }
     match v {
@@ -195,16 +201,56 @@ fn escape_field(f: &str, tsv: bool) -> std::borrow::Cow<'_, str> {
     f.into()
 }
 
+/// A table or column as a record batch (a column becomes one field named by
+/// its label).
+fn to_batch(v: &Value) -> Result<RecordBatch> {
+    let (fields, columns, n) = match v {
+        Value::Table(rows) => {
+            let st = rows.as_struct();
+            (st.fields().clone(), st.columns().to_vec(), st.len())
+        }
+        Value::Column { array, name } => (
+            Fields::from(vec![Field::new(name, array.data_type().clone(), true)]),
+            vec![array.clone()],
+            array.len(),
+        ),
+        _ => unreachable!("to_batch needs a table or column"),
+    };
+    let opts = RecordBatchOptions::new().with_row_count(Some(n));
+    Ok(RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        columns,
+        &opts,
+    )?)
+}
+
+/// Rows per record batch in Arrow output.
+const ARROW_BATCH: usize = 64 * 1024;
+
+/// An Arrow IPC stream, keeping the columns' types (dictionaries,
+/// timestamps, nested values) as they are.
+fn write_arrow(v: &Value, w: &mut impl Write) -> Result<()> {
+    let batch = match v {
+        Value::Table(_) | Value::Column { .. } => to_batch(v)?,
+        Value::Grouped { .. } => anyhow::bail!(
+            "Arrow output needs a table: after group_by, use an object like {{k, n: count}} or map(...)"
+        ),
+        Value::Json(_) => {
+            anyhow::bail!("Arrow output needs a table or a column, not a single JSON value")
+        }
+    };
+    let mut out = StreamWriter::try_new(w, &batch.schema())?;
+    for start in (0..batch.num_rows()).step_by(ARROW_BATCH) {
+        out.write(&batch.slice(start, ARROW_BATCH.min(batch.num_rows() - start)))?;
+    }
+    out.finish()?;
+    Ok(())
+}
+
 fn write_table(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result<()> {
     match v {
-        Value::Table(rows) => {
-            let batch = RecordBatch::from(rows.as_struct());
-            writeln!(w, "{}", pretty_format_batches(&[batch])?)?;
-        }
-        Value::Column { array, name } => {
-            let batch =
-                RecordBatch::try_from_iter_with_nullable([(name.as_str(), array.clone(), true)])?;
-            writeln!(w, "{}", pretty_format_batches(&[batch])?)?;
+        Value::Table(_) | Value::Column { .. } => {
+            writeln!(w, "{}", pretty_format_batches(&[to_batch(v)?])?)?;
         }
         Value::Grouped { rows, groups } => {
             for (i, g) in groups.iter().enumerate() {

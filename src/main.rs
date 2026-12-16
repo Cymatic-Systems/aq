@@ -17,6 +17,7 @@ use clap::Parser;
 
 use crate::output::{Format, OutputOptions};
 
+const EXIT_USAGE: u8 = 2;
 const EXIT_COMPILE: u8 = 3;
 const EXIT_RUNTIME: u8 = 5;
 
@@ -30,7 +31,10 @@ const EXIT_RUNTIME: u8 = 5;
         aq -t 'select(.age > 30) | {name, age} | sort_by(.age; desc) | head(10)' people.arrow\n  \
         aq -r '.name | ascii_upcase' people.arrows\n  \
         aq 'group_by(.country) | {country, n: count, avg_age: mean(.age)}' people.arrow\n  \
-        cat people.arrows | aq length"
+        cat people.arrows | aq length\n  \
+        aq -r '\"\\(.name) is \\(.age)\"' people.arrow\n  \
+        aq --csv 'select(.age > 30) | {name, age}' people.arrow > people.csv\n  \
+        aq --arrow 'select(.country == \"IE\")' people.arrow | aq length"
 )]
 struct Cli {
     /// Filter to apply (default: `.`)
@@ -63,6 +67,10 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["table", "compact", "slurp", "raw_output"])]
     tsv: bool,
 
+    /// Write the result as an Arrow IPC stream (for aq, pyarrow, Polars, ...)
+    #[arg(long, conflicts_with_all = ["table", "compact", "slurp", "raw_output", "csv", "tsv"])]
+    arrow: bool,
+
     /// Colour JSON output (the default when stdout is a terminal and NO_COLOR is unset)
     #[arg(short = 'C', long, overrides_with = "monochrome_output")]
     color_output: bool,
@@ -78,6 +86,12 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.arrow && std::io::stdout().is_terminal() {
+        eprintln!(
+            "aq: refusing to write binary Arrow data to a terminal; redirect it to a file or pipe it"
+        );
+        return ExitCode::from(EXIT_USAGE);
+    }
 
     let mut files = cli.files;
     let filter_src = if cli.schema {
@@ -118,6 +132,8 @@ fn main() -> ExitCode {
             Format::Csv
         } else if cli.tsv {
             Format::Tsv
+        } else if cli.arrow {
+            Format::Arrow
         } else {
             Format::Json
         },

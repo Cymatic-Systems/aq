@@ -10,6 +10,9 @@ aq -t 'select(.age > 30) | {name, age} | sort_by(.age; desc) | head(10)' people.
 aq -r '.name | ascii_upcase' people.arrows        # raw strings, one per line
 aq 'group_by(.country) | {country, n: count, avg_age: mean(.age)}' people.arrow
 cat people.arrows | aq length                     # read from stdin
+aq -r '"\(.name) (\(.age))"' people.arrow           # string interpolation
+aq --csv 'select(.age > 30) | {name, age}' people.arrow > people.csv
+aq --arrow 'select(.country == "IE")' people.arrow | aq length   # Arrow out, Arrow in
 aq --schema people.arrow                          # column names / types
 ```
 
@@ -34,6 +37,7 @@ aq [OPTIONS] [FILTER] [FILE...]
 | `-t`, `--table` | pretty ASCII table |
 | `-s`, `--slurp` | print all results as one JSON array |
 | `--csv`, `--tsv` | CSV or TSV with a header row; nulls are empty, nested values are JSON (TSV escapes as jq's `@tsv`) |
+| `--arrow` | write the result as an Arrow IPC stream, keeping column types; a column becomes a one-column table (refuses to write to a terminal) |
 | `-C`, `--color-output` / `-M`, `--monochrome-output` | colour JSON output, or don't (default: colour on a terminal unless `NO_COLOR` is set) |
 | `--schema` | same as the `schema` filter |
 
@@ -104,6 +108,5 @@ The jq idiom `group_by(.k) | map({k: .[0].k, n: length})` also works.
 ## Not supported yet
 
 - Streaming or lazy evaluation: the whole input is loaded into memory.
-- Arrow IPC output.
 - Comma (multiple outputs) and array construction `[...]`.
 - Variables, `reduce`, and user-defined functions.

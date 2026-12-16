@@ -341,3 +341,63 @@ fn csv_and_tsv_output() {
         .code(5)
         .stderr(predicate::str::contains("CSV/TSV output needs a table"));
 }
+
+#[test]
+fn arrow_output_round_trips() {
+    let f = fixture();
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("out.arrows");
+    // An Arrow stream is a table, so a column comes back as a one-column table.
+    for (filter, rows, same_as) in [
+        (".", 6, "."),
+        (
+            "select(.country == \"IE\")",
+            3,
+            "select(.country == \"IE\")",
+        ),
+        (".name", 6, "{name}"),
+    ] {
+        let bytes = aq()
+            .args(["--arrow", filter])
+            .arg(&f.file)
+            .output()
+            .unwrap();
+        assert!(bytes.status.success(), "{filter}");
+        std::fs::write(&out, &bytes.stdout).unwrap();
+        assert_eq!(
+            stdout_of(&["length"], &out),
+            format!("{rows}\n"),
+            "{filter}"
+        );
+        // same rows, same JSON, same types as querying the input directly
+        assert_eq!(
+            stdout_of(&["-c", "."], &out),
+            stdout_of(&["-c", same_as], &f.file),
+            "{filter}"
+        );
+    }
+    let schema = |p: &PathBuf| stdout_of(&["--schema", "-c"], p);
+    aq().args(["--arrow", "."])
+        .arg(&f.file)
+        .output()
+        .map(|o| std::fs::write(&out, o.stdout).unwrap())
+        .unwrap();
+    assert_eq!(schema(&out), schema(&f.file));
+    // piped straight into another aq
+    let piped = aq()
+        .args(["--arrow", "select(.age > 40)"])
+        .arg(&f.file)
+        .output()
+        .unwrap()
+        .stdout;
+    aq().args(["-c", "{n: count}"])
+        .write_stdin(piped)
+        .assert()
+        .success()
+        .stdout("{\"n\":2}\n");
+    aq().args(["--arrow", "group_by(.country)"])
+        .arg(&f.file)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("Arrow output needs a table"));
+}
