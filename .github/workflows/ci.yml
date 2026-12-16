@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rustup picks up rust-toolchain.toml automatically
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --locked --release
+      - name: Smoke test the release binary
+        run: |
+          cargo run --locked --release --example make_sample -- "$RUNNER_TEMP/sample"
+          bin=target/release/aq
+          "$bin" --version
+          test "$("$bin" length "$RUNNER_TEMP/sample/people.arrow")" = 6
+          "$bin" -t 'group_by(.country) | {country, n: count}' "$RUNNER_TEMP/sample/people.arrows"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aq-linux-x86_64
+          path: target/release/aq
+          if-no-files-found: error
+
+  demo-scripts:
+    # The demo needs Docker and a 50 MB download, so CI only checks the scripts parse.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax
+        run: bash -n demo/env.sh
+      - name: Python syntax
+        run: python3 -m py_compile demo/py/*.py
