@@ -80,6 +80,8 @@ impl Expr {
         match self {
             Expr::Field(_, name) => name.clone(),
             Expr::Pipe(a, b) => match b.as_ref() {
+                // A converted column keeps its name.
+                Expr::Call(n, _) if n == "cast" || n == "try_cast" => a.label(),
                 Expr::Field(..) | Expr::Call(..) | Expr::Pipe(..) => b.label(),
                 _ => a.label(),
             },

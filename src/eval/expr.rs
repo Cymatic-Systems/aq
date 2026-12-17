@@ -831,6 +831,20 @@ fn call(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<Col> {
             arity(name, args, &[0])?;
             this().map(|a| strftime(&in_utc(a)?, "%Y-%m-%dT%H:%M:%SZ"))
         }
+        "cast" | "try_cast" => {
+            arity(name, args, &[1])?;
+            let strict = name == "cast";
+            match &args[0] {
+                Expr::Object(spec) => {
+                    let spec = cast_spec(name, spec)?;
+                    this().map(|a| cast_fields(a, &spec, strict))
+                }
+                e => {
+                    let t = cast_type(name, e)?;
+                    this().map(|a| cast_value(a, &t, strict))
+                }
+            }
+        }
         "desc" | "asc" => bail!("`{name}` can only be used as the second argument of `sort_by`"),
         _ if is_aggregate(name) => bail!(
             "aggregate `{name}` cannot be used here (aggregates are allowed in top-level expressions, objects, select and sort_by)"
@@ -840,6 +854,114 @@ fn call(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<Col> {
         ),
         _ => bail!("unknown function `{name}/{}`", args.len()),
     }
+}
+
+/// The type argument of `cast`: an Arrow type name, as `aq --schema` prints it.
+pub fn cast_type(name: &str, e: &Expr) -> Result<DataType> {
+    let s = match const_value(e) {
+        Ok(Lit::Str(s)) => s,
+        _ => bail!(
+            "`{name}` takes an Arrow type name as a string, e.g. `{name}(\"Int32\")`, or an object of them, e.g. `{name}({{age: \"Int32\"}})`"
+        ),
+    };
+    s.trim().parse().map_err(|e: arrow::error::ArrowError| {
+        let e = e.to_string();
+        let e = e.strip_prefix("Parser error: ").unwrap_or(&e).to_string();
+        anyhow!("`{name}`: {e}")
+    })
+}
+
+/// The argument of `cast({name: "Type", ...})`.
+pub fn cast_spec(name: &str, spec: &[(String, Expr)]) -> Result<Vec<(String, DataType)>> {
+    spec.iter()
+        .map(|(k, e)| {
+            Ok((
+                k.clone(),
+                cast_type(name, e).with_context(|| format!("field `{k}`"))?,
+            ))
+        })
+        .collect()
+}
+
+/// `cast(T)` / `try_cast(T)`: convert to the Arrow type `t`. `cast` fails on
+/// a value that cannot be converted; `try_cast` makes it `null`.
+pub fn cast_value(a: &ArrayRef, t: &DataType, strict: bool) -> Result<ArrayRef> {
+    let from = a.data_type();
+    if from == t {
+        return Ok(a.clone());
+    }
+    // As with `tostring`: objects and arrays become their JSON text.
+    if matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
+        let a = norm(a)?;
+        if is_nested(a.data_type()) {
+            let text: ArrayRef = Arc::new(json_text(&a)?);
+            return cast_value(&text, t, strict);
+        }
+    }
+    ensure!(
+        arrow::compute::can_cast_types(from, t),
+        "cannot cast {from} to {t}"
+    );
+    let opts = CastOptions {
+        safe: !strict,
+        ..Default::default()
+    };
+    cast_with_options(a.as_ref(), t, &opts).map_err(|e| {
+        let e = e.to_string();
+        let e = e.strip_prefix("Cast error: ").unwrap_or(&e).to_string();
+        anyhow!("cannot cast {from} to {t}: {e} (try_cast gives null instead)")
+    })
+}
+
+/// `cast({field: "Type", ...})` on objects (structs): convert the named
+/// fields, keeping the others, the field order and each field's metadata.
+pub fn cast_fields(a: &ArrayRef, spec: &[(String, DataType)], strict: bool) -> Result<ArrayRef> {
+    let a = norm(a)?;
+    let DataType::Struct(fields) = a.data_type() else {
+        bail!(
+            "`cast` with an object of types needs objects, got {}",
+            a.data_type()
+        );
+    };
+    for (k, _) in spec {
+        if fields.find(k).is_none() {
+            let names: Vec<_> = fields.iter().map(|f| f.name().as_str()).collect();
+            bail!(
+                "no field named {k:?} to cast (available: {})",
+                names.join(", ")
+            );
+        }
+    }
+    let s = a.as_struct();
+    let mut new_fields = Vec::with_capacity(fields.len());
+    let mut columns = Vec::with_capacity(fields.len());
+    for (f, col) in fields.iter().zip(s.columns()) {
+        match spec.iter().find(|(k, _)| k == f.name()) {
+            None => {
+                new_fields.push(f.clone());
+                columns.push(col.clone());
+            }
+            Some((_, t)) => {
+                // Values under a null object are not data: don't let them fail.
+                let child = struct_field(&a, f.name())?;
+                let out = cast_value(&child, t, strict)
+                    .with_context(|| format!("field `{}`", f.name()))?;
+                let nullable = f.is_nullable() || out.null_count() > 0;
+                new_fields.push(Arc::new(
+                    f.as_ref()
+                        .clone()
+                        .with_data_type(t.clone())
+                        .with_nullable(nullable),
+                ));
+                columns.push(out);
+            }
+        }
+    }
+    Ok(Arc::new(StructArray::try_new(
+        Fields::from(new_fields),
+        columns,
+        s.nulls().cloned(),
+    )?))
 }
 
 /// `has(key)`: whether an object (struct) has a field, or an array (list)
