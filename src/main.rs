@@ -1,6 +1,7 @@
 //! aq: a jq-like query tool for Apache Arrow IPC files and streams.
 
 mod ast;
+mod color;
 mod error;
 mod eval;
 mod input;
@@ -8,14 +9,15 @@ mod lexer;
 mod output;
 mod parser;
 
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::output::OutputOptions;
+use crate::output::{Format, OutputOptions};
 
+const EXIT_USAGE: u8 = 2;
 const EXIT_COMPILE: u8 = 3;
 const EXIT_RUNTIME: u8 = 5;
 
@@ -23,19 +25,25 @@ const EXIT_RUNTIME: u8 = 5;
 #[command(
     name = "aq",
     version,
-    about = "jq-like query tool for Apache Arrow IPC files (.arrow/.feather) and streams (.arrows)",
+    about = "jq-like query tool for Apache Arrow IPC files (.arrow/.feather) and streams (.arrows), and JSON",
     after_help = "Examples:\n  \
         aq . data.arrow\n  \
         aq -t 'select(.age > 30) | {name, age} | sort_by(.age; desc) | head(10)' people.arrow\n  \
         aq -r '.name | ascii_upcase' people.arrows\n  \
         aq 'group_by(.country) | {country, n: count, avg_age: mean(.age)}' people.arrow\n  \
-        cat people.arrows | aq length"
+        cat people.arrows | aq length\n  \
+        aq -r '\"\\(.name) is \\(.age)\"' people.arrow\n  \
+        aq -o csv 'select(.age > 30) | {name, age}' people.arrow > people.csv\n  \
+        aq -o arrow 'select(.country == \"IE\")' people.arrow | aq -o arrow 'sort_by(.age)' | aq -t .\n  \
+        aq -t 'sort_by(.age)' people.ndjson\n  \
+        aq -o arrow --input-schema 'age: Int32, joined: Date32' . people.json > people.arrows"
 )]
 struct Cli {
     /// Filter to apply (default: `.`)
     filter: Option<String>,
 
-    /// Input files in Arrow IPC file or stream format; `-` or none reads stdin
+    /// Input files: Arrow IPC (file or stream format) or JSON (NDJSON or
+    /// arrays of objects, one object per row); `-` or none reads stdin
     files: Vec<String>,
 
     /// Compact output: one JSON value per line
@@ -46,21 +54,73 @@ struct Cli {
     #[arg(short, long)]
     raw_output: bool,
 
-    /// Pretty-print results as a table
-    #[arg(short, long, conflicts_with_all = ["compact", "slurp"])]
+    /// Pretty-print results as a table (same as `-o table`)
+    #[arg(short, long, conflicts_with = "output")]
     table: bool,
+
+    /// Output format
+    #[arg(short, long, value_enum, value_name = "FORMAT", default_value_t = Format::Json)]
+    output: Format,
 
     /// Emit all results as a single JSON array
     #[arg(short, long)]
     slurp: bool,
 
+    /// Colour JSON output (the default when stdout is a terminal and NO_COLOR is unset)
+    #[arg(short = 'C', long, overrides_with = "monochrome_output")]
+    color_output: bool,
+
+    /// Never colour output
+    #[arg(short = 'M', long, overrides_with = "color_output")]
+    monochrome_output: bool,
+
     /// Print the input schema (shortcut for the `schema` filter)
     #[arg(long)]
     schema: bool,
+
+    /// Column types for JSON input, in place of the inferred ones, e.g.
+    /// 'age: Int32, joined: Date32, seen: Timestamp(ms, "UTC")'. Unnamed
+    /// columns keep their inferred types.
+    #[arg(long, value_name = "SPEC")]
+    input_schema: Option<String>,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let format = if cli.table { Format::Table } else { cli.output };
+    if format != Format::Json {
+        let json_only: Vec<&str> = [
+            (cli.compact, "-c"),
+            (cli.slurp, "-s"),
+            (cli.raw_output, "-r"),
+        ]
+        .into_iter()
+        .filter_map(|(on, flag)| on.then_some(flag))
+        .collect();
+        if !json_only.is_empty() {
+            eprintln!(
+                "aq: {} only apply to JSON output, not to {}",
+                json_only.join(", "),
+                format.name()
+            );
+            return ExitCode::from(EXIT_USAGE);
+        }
+    }
+    if matches!(format, Format::Arrow | Format::ArrowFile) && std::io::stdout().is_terminal() {
+        eprintln!(
+            "aq: refusing to write binary Arrow data to a terminal; redirect it to a file or pipe it"
+        );
+        return ExitCode::from(EXIT_USAGE);
+    }
+
+    let overrides = match cli.input_schema.as_deref().map(input::parse_type_overrides) {
+        None => Vec::new(),
+        Some(Ok(o)) => o,
+        Some(Err(e)) => {
+            eprintln!("aq: --input-schema: {e:#}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
 
     let mut files = cli.files;
     let filter_src = if cli.schema {
@@ -87,14 +147,22 @@ fn main() -> ExitCode {
         }
     };
 
+    let color = if cli.color_output {
+        true
+    } else if cli.monochrome_output {
+        false
+    } else {
+        std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+    };
     let opts = OutputOptions {
+        format,
         compact: cli.compact,
         raw: cli.raw_output,
-        table: cli.table,
         slurp: cli.slurp,
+        color,
     };
 
-    match run(&filter, &files, opts) {
+    match run(&filter, &files, &overrides, opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
@@ -104,8 +172,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(filter: &ast::Expr, files: &[String], opts: OutputOptions) -> anyhow::Result<()> {
-    let batch = input::read_inputs(files)?;
+fn run(
+    filter: &ast::Expr,
+    files: &[String],
+    overrides: &input::TypeOverrides,
+    opts: OutputOptions,
+) -> anyhow::Result<()> {
+    let batch = input::read_inputs(files, overrides)?;
     let result = eval::eval(filter, eval::Value::from_batch(batch))?;
     let stdout = std::io::stdout();
     let mut out = BufWriter::new(stdout.lock());

@@ -5,9 +5,10 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
-arrow = { version = "60.2.0", default-features = false, features = ["ipc", "ipc_compression", "prettyprint", "chrono-tz"] }
+arrow = { version = "60.2.0", default-features = false, features = ["ipc", "ipc_compression", "json", "prettyprint", "chrono-tz"] }
 clap = { version = "4.6.10", features = ["derive"] }
 regex = "1.13.2"
+serde = "1.0.230"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
 [dev-dependencies]

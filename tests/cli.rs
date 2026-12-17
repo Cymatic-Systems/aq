@@ -252,7 +252,9 @@ fn runtime_errors_exit_5() {
         .write_stdin("this is not arrow")
         .assert()
         .code(5)
-        .stderr(predicate::str::contains("not an Arrow IPC file or stream"));
+        .stderr(predicate::str::contains(
+            "not JSON, or an Arrow IPC file or stream",
+        ));
 }
 
 #[test]
@@ -267,4 +269,143 @@ fn mismatched_schemas_are_rejected() {
         .assert()
         .code(5)
         .stderr(predicate::str::contains("does not match"));
+}
+
+#[test]
+fn color_flags() {
+    let f = fixture();
+    let run = |flags: &[&str]| {
+        let mut args = vec!["-c", "first | {name, age}"];
+        args.extend_from_slice(flags);
+        stdout_of(&args, &f.file)
+    };
+    // not a terminal: plain by default
+    assert_eq!(run(&[]), "{\"name\":\"Alice\",\"age\":34}\n");
+    let colored = run(&["-C"]);
+    assert!(colored.contains("\x1b[34;1m\"name\"\x1b[0m"), "{colored:?}");
+    assert!(
+        colored.contains("\x1b[0;32m\"Alice\"\x1b[0m"),
+        "{colored:?}"
+    );
+    assert!(colored.contains("\x1b[0;39m34\x1b[0m"), "{colored:?}");
+    // the last of -C / -M wins
+    assert_eq!(run(&["-C", "-M"]), run(&[]));
+    assert_eq!(run(&["-M", "-C"]), colored);
+    // raw strings are never coloured
+    assert_eq!(
+        stdout_of(&["-C", "-r", ".name | head(1)"], &f.file),
+        "Alice\n"
+    );
+}
+
+#[test]
+fn csv_and_tsv_output() {
+    let f = fixture();
+    let q = "select(.id == 1 or .id == 3) | {id, name, score, tags, address, last_login}";
+    assert_eq!(
+        stdout_of(&["-o", "csv", q], &f.file),
+        concat!(
+            "id,name,score,tags,address,last_login\n",
+            r#"1,Alice,88.5,"[""admin"",""dev""]","{""city"":""Dublin"",""zip"":""D02""}",2024-05-29T16:26:40Z"#,
+            "\n",
+            r#"3,Carol,,[],"{""city"":""Cork"",""zip"":null}","#,
+            "\n"
+        )
+    );
+    assert_eq!(
+        stdout_of(&["-o", "tsv", q], &f.file),
+        concat!(
+            "id\tname\tscore\ttags\taddress\tlast_login\n",
+            "1\tAlice\t88.5\t[\"admin\",\"dev\"]\t{\"city\":\"Dublin\",\"zip\":\"D02\"}\t2024-05-29T16:26:40Z\n",
+            "3\tCarol\t\t[]\t{\"city\":\"Cork\",\"zip\":null}\t\n"
+        )
+    );
+    // a column gets its label as the header; quoting and escaping
+    assert_eq!(
+        stdout_of(
+            &["-o", "csv", r#".name | head(1) | "a,\"\(.)\"\nb""#],
+            &f.file
+        ),
+        "value\n\"a,\"\"Alice\"\"\nb\"\n"
+    );
+    assert_eq!(
+        stdout_of(
+            &["-o", "tsv", r#".name | head(1) | "a\t\(.)\\b\nc""#],
+            &f.file
+        ),
+        "value\na\\tAlice\\\\b\\nc\n"
+    );
+    // after group_by, an object per group works; the groups themselves don't
+    assert_eq!(
+        stdout_of(
+            &["-o", "csv", "group_by(.country) | {country, n: count}"],
+            &f.file
+        ),
+        "country,n\nFR,1\nIE,3\nUS,2\n"
+    );
+    aq().args(["-o", "csv", "group_by(.country)"])
+        .arg(&f.file)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("CSV/TSV output needs a table"));
+}
+
+#[test]
+fn arrow_output_round_trips() {
+    let f = fixture();
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("out.arrows");
+    // An Arrow stream is a table, so a column comes back as a one-column table.
+    for (filter, rows, same_as) in [
+        (".", 6, "."),
+        (
+            "select(.country == \"IE\")",
+            3,
+            "select(.country == \"IE\")",
+        ),
+        (".name", 6, "{name}"),
+    ] {
+        let bytes = aq()
+            .args(["-o", "arrow", filter])
+            .arg(&f.file)
+            .output()
+            .unwrap();
+        assert!(bytes.status.success(), "{filter}");
+        std::fs::write(&out, &bytes.stdout).unwrap();
+        assert_eq!(
+            stdout_of(&["length"], &out),
+            format!("{rows}\n"),
+            "{filter}"
+        );
+        // same rows, same JSON, same types as querying the input directly
+        assert_eq!(
+            stdout_of(&["-c", "."], &out),
+            stdout_of(&["-c", same_as], &f.file),
+            "{filter}"
+        );
+    }
+    let schema = |p: &PathBuf| stdout_of(&["--schema", "-c"], p);
+    aq().args(["-o", "arrow", "."])
+        .arg(&f.file)
+        .output()
+        .map(|o| std::fs::write(&out, o.stdout).unwrap())
+        .unwrap();
+    assert_eq!(schema(&out), schema(&f.file));
+    // piped straight into another aq
+    let piped = aq()
+        .args(["-o", "arrow", "select(.age > 40)"])
+        .arg(&f.file)
+        .output()
+        .unwrap()
+        .stdout;
+    aq().args(["-c", "{n: count}"])
+        .write_stdin(piped)
+        .assert()
+        .success()
+        .stdout("{\"n\":2}\n");
+    aq().args(["-o", "arrow", "group_by(.country)"])
+        .arg(&f.file)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("Arrow output needs a table"));
 }

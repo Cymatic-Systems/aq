@@ -22,11 +22,15 @@ use crate::ast::{Expr, Lit};
 use agg::{contains_agg, eval_agg, eval_rowwise, group_indices, sort_indices};
 use expr::{const_int, const_value, list_explode, truthy};
 
+/// Schema-level metadata of a table (Arrow `Schema::metadata`). It follows
+/// the table through every operation that keeps it a table.
+pub type Meta = arrow::datatypes::Metadata;
+
 /// The value flowing through a pipeline.
 #[derive(Debug, Clone)]
 pub enum Value {
     /// A table: one row per element of the struct array.
-    Table(ArrayRef),
+    Table { rows: ArrayRef, meta: Meta },
     /// A stream of plain values (e.g. the result of `.name`).
     Column { array: ArrayRef, name: String },
     /// The result of `group_by`: `rows` (a Table or Column) split into groups.
@@ -40,29 +44,45 @@ pub enum Value {
 
 impl Value {
     pub fn from_batch(batch: RecordBatch) -> Value {
-        Value::Table(Arc::new(StructArray::from(batch)))
+        let meta = batch.schema().metadata().clone();
+        Value::Table {
+            rows: Arc::new(StructArray::from(batch)),
+            meta,
+        }
+    }
+
+    /// The schema metadata of a table; empty for other values.
+    pub fn meta(&self) -> Meta {
+        match self {
+            Value::Table { meta, .. } => meta.clone(),
+            Value::Grouped { rows, .. } => rows.meta(),
+            _ => Meta::default(),
+        }
     }
 
     /// The row array of a Table or Column.
     pub fn rows(&self) -> Option<&ArrayRef> {
         match self {
-            Value::Table(a) | Value::Column { array: a, .. } => Some(a),
+            Value::Table { rows: a, .. } | Value::Column { array: a, .. } => Some(a),
             _ => None,
         }
     }
 
     fn is_table(&self) -> bool {
-        matches!(self, Value::Table(_))
+        matches!(self, Value::Table { .. })
     }
 
     /// Same kind of value (Table/Column) with different rows.
-    fn with_rows(&self, rows: ArrayRef) -> Value {
+    pub fn with_rows(&self, rows: ArrayRef) -> Value {
         match self {
             Value::Column { name, .. } => Value::Column {
                 array: rows,
                 name: name.clone(),
             },
-            _ => Value::Table(rows),
+            _ => Value::Table {
+                rows,
+                meta: self.meta(),
+            },
         }
     }
 }
@@ -76,6 +96,8 @@ const TABLE_OPS: &[&str] = &[
     "group_by",
     "unique_by",
     "unique",
+    "min_by",
+    "max_by",
     "head",
     "limit",
     "tail",
@@ -167,12 +189,14 @@ fn eval_rowwise_value(e: &Expr, v: Value, force_agg: bool) -> Result<Value> {
     } else {
         eval_rowwise(e, rows, is_table)?
     };
-    Ok(wrap_result(e, out))
+    Ok(wrap_result(e, out, v.meta()))
 }
 
-fn wrap_result(e: &Expr, out: ArrayRef) -> Value {
+/// An object expression makes a table (keeping the input's schema
+/// metadata); anything else a column.
+fn wrap_result(e: &Expr, out: ArrayRef, meta: Meta) -> Value {
     if matches!(e, Expr::Object(_)) {
-        Value::Table(out)
+        Value::Table { rows: out, meta }
     } else {
         Value::Column {
             array: out,
@@ -299,6 +323,18 @@ fn table_op(name: &str, args: &[Expr], v: Value, force_agg: bool) -> Result<Valu
                 .into();
             take_rows(&v, &rows, &firsts)
         }
+        "min_by" | "max_by" => {
+            // As in jq: the first row with the smallest key, or the last row
+            // with the largest (null is the smallest value).
+            arity(name, args, &[1])?;
+            if n == 0 {
+                return Ok(Value::Json(serde_json::Value::Null));
+            }
+            let keys = eval_keys(&args[0], &rows, is_table)?;
+            let order = sort_indices(&keys, false)?;
+            let i = order.value(if name == "min_by" { 0 } else { n - 1 });
+            Ok(v.with_rows(rows.slice(i as usize, 1)))
+        }
         "head" | "limit" => {
             arity(name, args, &[if name == "head" { 0 } else { 1 }, 1, 2])?;
             let k = match args.first() {
@@ -403,7 +439,7 @@ fn eval_map(f: &Expr, v: Value) -> Result<Value> {
         _ => {
             let rows = v.rows().expect("table or column");
             let out = eval_rowwise(f, rows, v.is_table())?;
-            Ok(wrap_result(f, out))
+            Ok(wrap_result(f, out, v.meta()))
         }
     }
 }
@@ -514,7 +550,11 @@ fn per_group(
         kind.get_or_insert(r);
     }
     let Some(kind) = kind else {
-        return Ok(wrap_result(f, Arc::new(arrow::array::NullArray::new(0))));
+        return Ok(wrap_result(
+            f,
+            Arc::new(arrow::array::NullArray::new(0)),
+            Meta::default(),
+        ));
     };
     let refs: Vec<&dyn Array> = outs.iter().map(|a| a.as_ref()).collect();
     let all = concat(&refs).context("groups produced results of different types")?;

@@ -8,7 +8,7 @@ use arrow::array::{
     ArrayRef, Date32Array, Float64Array, Int32Array, ListBuilder, RecordBatch, StringArray,
     StringBuilder, StructArray, TimestampMillisecondArray,
 };
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ipc::writer::{FileWriter, IpcWriteOptions, StreamWriter};
 
 /// A small "people" table exercising nulls, lists, structs and temporals.
@@ -100,6 +100,27 @@ pub fn people() -> RecordBatch {
         ("last_login", last_login),
     ])
     .expect("valid sample batch")
+}
+
+/// `people()` with schema metadata `{source: test, version: 1}` and field
+/// metadata on `name` (`unit: label`) and `score` (`unit: points`).
+pub fn people_with_metadata() -> RecordBatch {
+    let batch = people();
+    let fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| {
+            let f = f.as_ref().clone();
+            match f.name().as_str() {
+                "name" => f.with_metadata([("unit", "label")]),
+                "score" => f.with_metadata([("unit", "points")]),
+                _ => f,
+            }
+        })
+        .collect();
+    let schema = Schema::new(fields).with_metadata([("source", "test"), ("version", "1")]);
+    batch.with_schema(Arc::new(schema)).expect("same fields")
 }
 
 /// Write `batch` in the IPC file format, split into batches of `chunk` rows.

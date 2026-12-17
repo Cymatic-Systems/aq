@@ -5,6 +5,7 @@
 //! and results computed only from literals stay as length-1 [`Col::Scalar`]s
 //! so that kernels can broadcast them without allocating.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -15,15 +16,31 @@ use arrow::array::{
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::kernels::comparison as like;
+use arrow::compute::kernels::temporal::{DatePart, date_part};
 use arrow::compute::kernels::{boolean, cmp, concat_elements, filter, numeric, zip};
 use arrow::compute::{CastOptions, cast, cast_with_options, take};
-use arrow::datatypes::{DataType, Field, Fields, Float64Type, Int64Type};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Type, Int64Type, TimeUnit};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use regex::Regex;
 
 use crate::ast::{BinOp, Expr, Lit};
 use crate::eval::agg::is_aggregate;
 use crate::eval::is_table_op;
+
+/// The input field that `e` reads unchanged, when `e` is a plain top-level
+/// column reference (`.name`) and `dot` is a table.
+fn source_field<'a>(e: &Expr, dot: &'a ArrayRef) -> Option<&'a FieldRef> {
+    let Expr::Field(base, name) = e else {
+        return None;
+    };
+    if !matches!(base.as_ref(), Expr::Identity) {
+        return None;
+    }
+    match dot.data_type() {
+        DataType::Struct(fields) => fields.find(name).map(|(_, f)| f),
+        _ => None,
+    }
+}
 
 /// Result of evaluating an expression over a column.
 #[derive(Debug, Clone)]
@@ -157,10 +174,35 @@ pub fn eval_col(e: &Expr, dot: &ArrayRef) -> Result<Col> {
             let schema_fields: Fields = fields
                 .iter()
                 .zip(&arrays)
-                .map(|((k, _), a)| Field::new(k, a.data_type().clone(), true))
+                .map(|((k, v), a)| match source_field(v, dot) {
+                    // `{name}` / `{n: .name}`: keep the column's nullability and
+                    // field metadata.
+                    Some(f) if f.data_type() == a.data_type() => {
+                        f.as_ref().clone().with_name(k.as_str())
+                    }
+                    _ => Field::new(k, a.data_type().clone(), true),
+                })
                 .collect();
             let s = StructArray::try_new_with_length(schema_fields, arrays, None, n)?;
             Ok(Col::wrap(all_scalar, Arc::new(s)))
+        }
+        Expr::Interp(parts) => {
+            let cols = parts
+                .iter()
+                .map(|p| eval_col(p, dot))
+                .collect::<Result<Vec<_>>>()?;
+            let all_scalar = cols.iter().all(Col::is_scalar);
+            let n = if all_scalar { 1 } else { dot.len() };
+            let mut acc: Option<StringArray> = None;
+            for c in cols {
+                let text = interp_text(&c.into_array(n)?)?;
+                acc = Some(match acc {
+                    None => text,
+                    Some(a) => concat_elements::concat_elements_utf8(&a, &text)?,
+                });
+            }
+            let out = acc.unwrap_or_else(|| StringArray::from(vec![""]));
+            Ok(Col::wrap(all_scalar, Arc::new(out)))
         }
         Expr::If(c, t, f) => {
             let cond = eval_col(c, dot)?;
@@ -772,6 +814,23 @@ fn call(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<Col> {
                 .collect();
             Ok(Col::Array(Arc::new(out)))
         }
+        "has" => {
+            arity(name, args, &[1])?;
+            has(dot, &const_value(&args[0])?)
+        }
+        "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "dayofyear" => {
+            arity(name, args, &[0])?;
+            this().map(|a| date_part_fn(a, name))
+        }
+        "strftime" => {
+            arity(name, args, &[1])?;
+            let fmt = const_str(&args[0], "the strftime format")?;
+            this().map(|a| strftime(a, &fmt))
+        }
+        "todate" | "date" => {
+            arity(name, args, &[0])?;
+            this().map(|a| strftime(&in_utc(a)?, "%Y-%m-%dT%H:%M:%SZ"))
+        }
         "desc" | "asc" => bail!("`{name}` can only be used as the second argument of `sort_by`"),
         _ if is_aggregate(name) => bail!(
             "aggregate `{name}` cannot be used here (aggregates are allowed in top-level expressions, objects, select and sort_by)"
@@ -781,6 +840,113 @@ fn call(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<Col> {
         ),
         _ => bail!("unknown function `{name}/{}`", args.len()),
     }
+}
+
+/// `has(key)`: whether an object (struct) has a field, or an array (list)
+/// has an element at an index, as in jq.
+fn has(dot: &ArrayRef, key: &Lit) -> Result<Col> {
+    let a = norm(dot)?;
+    match (a.data_type(), key) {
+        (DataType::Struct(fields), Lit::Str(k)) => {
+            let found = fields.iter().any(|f| f.name() == k);
+            Ok(Col::Scalar(Arc::new(BooleanArray::from(vec![found]))))
+        }
+        (DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..), Lit::Int(i)) => {
+            let lens = length(&a)?;
+            let lens = lens.as_primitive::<Int64Type>();
+            let out: BooleanArray = lens.iter().map(|n| n.map(|n| *i >= 0 && *i < n)).collect();
+            Ok(Col::Array(Arc::new(out)))
+        }
+        (DataType::Struct(_), _) => bail!("`has` on an object needs a string key"),
+        (dt, _) if json_type(dt) == "array" => bail!("`has` on an array needs an integer index"),
+        (dt, _) => bail!("`has` expects an object or an array, got {dt}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dates and times
+
+/// `year`, `hour`, `weekday`, ...: one component of a date or timestamp.
+/// Time-zone-aware timestamps give the component in their own zone.
+fn date_part_fn(a: &ArrayRef, name: &str) -> Result<ArrayRef> {
+    let a = norm(a)?;
+    let part = match name {
+        "year" => DatePart::Year,
+        "month" => DatePart::Month,
+        "day" => DatePart::Day,
+        "hour" => DatePart::Hour,
+        "minute" => DatePart::Minute,
+        "second" => DatePart::Second,
+        // 0 = Sunday, as in jq's gmtime and strftime("%w").
+        "weekday" => DatePart::DayOfWeekSunday0,
+        "dayofyear" => DatePart::DayOfYear,
+        _ => unreachable!("not a date part: {name}"),
+    };
+    match a.data_type() {
+        DataType::Null => Ok(a),
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => {
+            let a = as_timestamp(&a)?;
+            Ok(cast(&date_part(a.as_ref(), part)?, &DataType::Int64)?)
+        }
+        dt => bail!("`{name}` expects a date or timestamp, got {dt}"),
+    }
+}
+
+/// Dates become timestamps at midnight, so that every date part and
+/// strftime field applies to them.
+fn as_timestamp(a: &ArrayRef) -> Result<ArrayRef> {
+    Ok(match a.data_type() {
+        DataType::Date32 | DataType::Date64 => {
+            cast(a.as_ref(), &DataType::Timestamp(TimeUnit::Second, None))?
+        }
+        _ => a.clone(),
+    })
+}
+
+/// Time-zone-aware timestamps re-labelled as UTC (the instant is unchanged),
+/// for `todate`'s trailing `Z`.
+fn in_utc(a: &ArrayRef) -> Result<ArrayRef> {
+    let a = norm(a)?;
+    Ok(match a.data_type() {
+        DataType::Timestamp(unit, Some(_)) => {
+            cast(a.as_ref(), &DataType::Timestamp(*unit, Some("UTC".into())))?
+        }
+        _ => a,
+    })
+}
+
+/// `strftime(fmt)`: format dates and timestamps; numbers are seconds since
+/// the Unix epoch (UTC), as in jq.
+fn strftime(a: &ArrayRef, fmt: &str) -> Result<ArrayRef> {
+    let a = norm(a)?;
+    let a = match a.data_type() {
+        DataType::Null => return Ok(new_null_array(&DataType::Utf8, a.len())),
+        dt if is_number(dt) => {
+            let secs = cast(a.as_ref(), &DataType::Int64)?;
+            cast(
+                secs.as_ref(),
+                &DataType::Timestamp(TimeUnit::Second, Some("UTC".into())),
+            )?
+        }
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => as_timestamp(&a)?,
+        dt => bail!("`strftime` expects a date, timestamp or number, got {dt}"),
+    };
+    let opts = FormatOptions::default()
+        .with_timestamp_format(Some(fmt))
+        .with_timestamp_tz_format(Some(fmt));
+    let f = ArrayFormatter::try_new(a.as_ref(), &opts)?;
+    let mut out = StringBuilder::with_capacity(a.len(), a.len() * fmt.len());
+    let mut buf = String::new();
+    for i in 0..a.len() {
+        if a.is_null(i) {
+            out.append_null();
+            continue;
+        }
+        buf.clear();
+        write!(buf, "{}", f.value(i)).map_err(|_| anyhow!("invalid strftime format {fmt:?}"))?;
+        out.append_value(&buf);
+    }
+    Ok(Arc::new(out.finish()))
 }
 
 fn json_type(dt: &DataType) -> &'static str {
@@ -867,10 +1033,41 @@ fn join(a: &ArrayRef, sep: &str) -> Result<ArrayRef> {
     Ok(Arc::new(out))
 }
 
+/// Objects and arrays as compact JSON, other values as `tostring` gives
+/// them (strings unquoted). Nulls stay null.
+fn json_text(a: &ArrayRef) -> Result<StringArray> {
+    Ok(crate::output::to_json(a)?
+        .into_iter()
+        .map(|j| match j {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s),
+            j => Some(j.to_string()),
+        })
+        .collect())
+}
+
+fn is_nested(dt: &DataType) -> bool {
+    matches!(json_type(dt), "array" | "object")
+}
+
+/// A value inside `"\(...)"`, as in jq: strings as they are, `null` as
+/// "null", everything else as `tostring`.
+fn interp_text(a: &ArrayRef) -> Result<StringArray> {
+    let s = tostring(a)?;
+    let s = cast(s.as_ref(), &DataType::Utf8)?;
+    Ok(s.as_string::<i32>()
+        .iter()
+        .map(|v| Some(v.unwrap_or("null")))
+        .collect())
+}
+
 fn tostring(a: &ArrayRef) -> Result<ArrayRef> {
     let a = norm(a)?;
     if a.data_type() == &DataType::Utf8 {
         return Ok(a);
+    }
+    if is_nested(a.data_type()) {
+        return Ok(Arc::new(json_text(&a)?));
     }
     if (a.data_type().is_primitive() || a.data_type() == &DataType::Boolean)
         && let Ok(s) = cast(a.as_ref(), &DataType::Utf8)

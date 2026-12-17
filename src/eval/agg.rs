@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use arrow::array::{
-    Array, ArrayRef, AsArray, Float64Array, Int64Array, UInt32Array, new_null_array,
+    Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, UInt32Array, new_null_array,
 };
 use arrow::compute::kernels::aggregate;
 use arrow::compute::{SortOptions, cast, sort_to_indices, take};
@@ -20,7 +20,7 @@ use arrow::datatypes::{DataType, Float64Type, Int64Type};
 use arrow::row::{RowConverter, SortField};
 
 use crate::ast::Expr;
-use crate::eval::expr::{const_int, eval_col, norm};
+use crate::eval::expr::{const_int, eval_col, norm, truthy};
 
 const AGGREGATES: &[&str] = &[
     "count",
@@ -30,6 +30,8 @@ const AGGREGATES: &[&str] = &[
     "mean",
     "avg",
     "count_distinct",
+    "any",
+    "all",
 ];
 
 pub fn is_aggregate(name: &str) -> bool {
@@ -66,6 +68,7 @@ pub fn contains_agg(e: &Expr, dot_is_table: bool) -> bool {
         }
         Expr::Binary(_, a, b) | Expr::Comma(a, b) => rec(a) || rec(b),
         Expr::Object(fields) => fields.iter().any(|(_, v)| rec(v)),
+        Expr::Interp(parts) => parts.iter().any(rec),
         Expr::If(c, t, f) => rec(c) || rec(t) || f.as_deref().is_some_and(rec),
         Expr::Identity | Expr::Literal(_) | Expr::Const(_) => false,
     }
@@ -126,6 +129,7 @@ pub fn rewrite(e: &Expr, dot: &ArrayRef, dot_is_table: bool) -> Result<Expr> {
                 .map(|(k, v)| Ok((k.clone(), rec(v)?)))
                 .collect::<Result<_>>()?,
         ),
+        Expr::Interp(parts) => Expr::Interp(parts.iter().map(rec).collect::<Result<_>>()?),
         Expr::If(c, t, f) => Expr::If(bx(c)?, bx(t)?, f.as_deref().map(bx).transpose()?),
         Expr::Identity | Expr::Literal(_) | Expr::Const(_) => e.clone(),
     })
@@ -226,6 +230,16 @@ fn compute_aggregate(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<ArrayR
             } else {
                 take(col.as_ref(), &idx, None)?
             }
+        }
+        "any" | "all" => {
+            // jq truthiness: null and false are false. `all` of nothing is true.
+            let t = truthy(&col)?;
+            let hit = if name == "any" {
+                t.true_count() > 0
+            } else {
+                t.true_count() == t.len()
+            };
+            Arc::new(BooleanArray::from(vec![hit]))
         }
         _ => unreachable!("not an aggregate: {name}"),
     })
