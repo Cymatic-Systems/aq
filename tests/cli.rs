@@ -252,7 +252,9 @@ fn runtime_errors_exit_5() {
         .write_stdin("this is not arrow")
         .assert()
         .code(5)
-        .stderr(predicate::str::contains("not an Arrow IPC file or stream"));
+        .stderr(predicate::str::contains(
+            "not JSON, or an Arrow IPC file or stream",
+        ));
 }
 
 #[test]

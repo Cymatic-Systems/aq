@@ -1,6 +1,6 @@
 # aq
 
-`aq` is like `jq`, but for [Apache Arrow IPC](https://arrow.apache.org/docs/python/ipc.html) data. It reads files in both the IPC **file** format (`.arrow`, Feather v2) and the IPC **stream** format (`.arrows`), uncompressed or LZ4/ZSTD-compressed. It runs a jq-flavoured filter over the rows and prints the result as JSON or as a table.
+`aq` is like `jq`, but for [Apache Arrow IPC](https://arrow.apache.org/docs/python/ipc.html) data. It reads files in both the IPC **file** format (`.arrow`, Feather v2) and the IPC **stream** format (`.arrows`), uncompressed or LZ4/ZSTD-compressed, and JSON rows (NDJSON or arrays of objects). It runs a jq-flavoured filter over the rows and prints the result as JSON or as a table.
 
 Filters run **column by column** using Arrow compute kernels. Rows are never converted to JSON objects until output.
 
@@ -14,6 +14,8 @@ aq -r '"\(.name) (\(.age))"' people.arrow           # string interpolation
 aq -o csv 'select(.age > 30) | {name, age}' people.arrow > people.csv
 aq -o arrow 'select(.country == "IE")' people.arrow | aq -o arrow 'sort_by(.age)' | aq -t .   # chains
 aq --schema people.arrow                          # column names / types
+aq -t 'sort_by(.age)' people.ndjson               # JSON in, types inferred
+aq -o arrow --input-schema 'age: Int32, joined: Date32' . people.json > people.arrows
 ```
 
 To create sample data to play with:
@@ -39,15 +41,32 @@ aq [OPTIONS] [FILTER] [FILE...]
 | `-s`, `--slurp` | print all results as one JSON array |
 | `-C`, `--color-output` / `-M`, `--monochrome-output` | colour JSON output, or don't (default: colour on a terminal unless `NO_COLOR` is set) |
 | `--schema` | same as the `schema` filter |
+| `--input-schema SPEC` | column types for JSON input, e.g. `'age: Int32, joined: Date32'` (see below) |
 
 - `-c`, `-r` and `-s` only apply to JSON output.
 - `-o csv` / `-o tsv` write a header row; nulls are empty and nested values are JSON (TSV escapes as jq's `@tsv`).
 - `-o arrow` / `-o arrow-file` keep everything Arrow knows about the result: column types, nullability, field metadata and schema metadata, so `aq -o arrow … | aq …` chains lose nothing. Table operations (`select`, `sort_by`, `head`, ...) keep all of it; an object like `{name, n: .score}` keeps the field metadata of the columns it copies, and computed columns start without any. A bare column (`.name`) becomes a one-column table. Arrow output refuses to write to a terminal.
 - With several input files, schema metadata comes from the first one.
 - The filter defaults to `.`. If the only argument names an existing file, `aq` treats it as the input (`aq data.arrow` is the same as `aq . data.arrow`).
-- With no files, or with `-`, `aq` reads stdin. The format (file or stream) is detected automatically.
-- If you pass several files, `aq` joins them into one table. They must all have the same schema.
+- With no files, or with `-`, `aq` reads stdin. The format (Arrow file, Arrow stream or JSON) is detected automatically for each input.
+- If you pass several files, `aq` joins them into one table. Arrow inputs must all have the same schema.
 - Exit codes: `2` for usage errors, `3` for filter syntax errors, `5` for runtime and I/O errors.
+
+## JSON input
+
+Input that starts with `{` or `[` is read as JSON: one object per row, as NDJSON, objects separated by any whitespace, or arrays of objects (or a mix). Nested objects become struct columns and arrays become list columns.
+
+Column types are inferred from all the JSON rows together: whole numbers become `Int64`, numbers with a fraction (or a mix of both) `Float64`, `true`/`false` `Boolean`, a column that mixes strings with other scalars `Utf8`, and a column that is always `null` or missing `Null`. Columns appear in the order they are first seen; a key missing from a row is `null`. A field that holds an object in some rows and a scalar or array in others is an error.
+
+`--input-schema` replaces the inferred types of the columns it names; the rest are still inferred. Types are written as `aq --schema` prints them, so dates and timestamps can be read from strings or numbers:
+
+```sh
+aq --input-schema 'age: Int32, joined: Date32, last_login: Timestamp(ms, "UTC"), country: Dictionary(Int32, Utf8)' . people.ndjson
+```
+
+Quote a column name with a comma or colon in it as a JSON string: `'"a, b": Int64'`. A value that doesn't fit its column's type is an error that names the column.
+
+When JSON and Arrow inputs are given together, the JSON rows are read with the Arrow schema; `--input-schema` only applies when every input is JSON.
 
 ## Data model
 

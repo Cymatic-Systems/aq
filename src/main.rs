@@ -25,7 +25,7 @@ const EXIT_RUNTIME: u8 = 5;
 #[command(
     name = "aq",
     version,
-    about = "jq-like query tool for Apache Arrow IPC files (.arrow/.feather) and streams (.arrows)",
+    about = "jq-like query tool for Apache Arrow IPC files (.arrow/.feather) and streams (.arrows), and JSON",
     after_help = "Examples:\n  \
         aq . data.arrow\n  \
         aq -t 'select(.age > 30) | {name, age} | sort_by(.age; desc) | head(10)' people.arrow\n  \
@@ -34,13 +34,16 @@ const EXIT_RUNTIME: u8 = 5;
         cat people.arrows | aq length\n  \
         aq -r '\"\\(.name) is \\(.age)\"' people.arrow\n  \
         aq -o csv 'select(.age > 30) | {name, age}' people.arrow > people.csv\n  \
-        aq -o arrow 'select(.country == \"IE\")' people.arrow | aq -o arrow 'sort_by(.age)' | aq -t ."
+        aq -o arrow 'select(.country == \"IE\")' people.arrow | aq -o arrow 'sort_by(.age)' | aq -t .\n  \
+        aq -t 'sort_by(.age)' people.ndjson\n  \
+        aq -o arrow --input-schema 'age: Int32, joined: Date32' . people.json > people.arrows"
 )]
 struct Cli {
     /// Filter to apply (default: `.`)
     filter: Option<String>,
 
-    /// Input files in Arrow IPC file or stream format; `-` or none reads stdin
+    /// Input files: Arrow IPC (file or stream format) or JSON (NDJSON or
+    /// arrays of objects, one object per row); `-` or none reads stdin
     files: Vec<String>,
 
     /// Compact output: one JSON value per line
@@ -74,6 +77,12 @@ struct Cli {
     /// Print the input schema (shortcut for the `schema` filter)
     #[arg(long)]
     schema: bool,
+
+    /// Column types for JSON input, in place of the inferred ones, e.g.
+    /// 'age: Int32, joined: Date32, seen: Timestamp(ms, "UTC")'. Unnamed
+    /// columns keep their inferred types.
+    #[arg(long, value_name = "SPEC")]
+    input_schema: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -103,6 +112,15 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(EXIT_USAGE);
     }
+
+    let overrides = match cli.input_schema.as_deref().map(input::parse_type_overrides) {
+        None => Vec::new(),
+        Some(Ok(o)) => o,
+        Some(Err(e)) => {
+            eprintln!("aq: --input-schema: {e:#}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
 
     let mut files = cli.files;
     let filter_src = if cli.schema {
@@ -144,7 +162,7 @@ fn main() -> ExitCode {
         color,
     };
 
-    match run(&filter, &files, opts) {
+    match run(&filter, &files, &overrides, opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
@@ -154,8 +172,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(filter: &ast::Expr, files: &[String], opts: OutputOptions) -> anyhow::Result<()> {
-    let batch = input::read_inputs(files)?;
+fn run(
+    filter: &ast::Expr,
+    files: &[String],
+    overrides: &input::TypeOverrides,
+    opts: OutputOptions,
+) -> anyhow::Result<()> {
+    let batch = input::read_inputs(files, overrides)?;
     let result = eval::eval(filter, eval::Value::from_batch(batch))?;
     let stdout = std::io::stdout();
     let mut out = BufWriter::new(stdout.lock());
