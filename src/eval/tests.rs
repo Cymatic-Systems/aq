@@ -433,3 +433,39 @@ fn string_interpolation() {
     // tostring on nested values gives JSON
     assert_eq!(run(".tags | tostring | head(1)"), r#""[\"a\",\"b\"]""#);
 }
+
+#[test]
+fn schema_metadata_follows_the_table() {
+    let batch = people();
+    let schema = batch
+        .schema()
+        .as_ref()
+        .clone()
+        .with_metadata([("source", "test")]);
+    let batch = batch.with_schema(Arc::new(schema)).unwrap();
+    let expected = std::collections::HashMap::from([("source".to_string(), "test".to_string())]);
+    let meta_of = |f: &str| {
+        eval(&parse(f).unwrap(), Value::from_batch(batch.clone()))
+            .unwrap_or_else(|e| panic!("{f}: {e}"))
+            .meta()
+    };
+    for f in [
+        ".",
+        "select(.age > 30)",
+        "sort_by(.age; desc)",
+        "head(2) | reverse",
+        "unique_by(.country)",
+        "max_by(.age)",
+        "{name}",
+        "map({n: .name})",
+        "group_by(.country)",
+        "group_by(.country) | {country, n: count}",
+        "group_by(.country) | map(max_by(.score))",
+    ] {
+        assert!(meta_of(f) == expected, "{f}: {:?}", meta_of(f));
+    }
+    // columns and JSON values are not tables
+    for f in [".name", "length", "keys"] {
+        assert!(meta_of(f).is_empty(), "{f}");
+    }
+}

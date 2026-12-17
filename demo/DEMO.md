@@ -148,19 +148,22 @@ All three print `{"trips":145240,"avg_tip":8.86350240980447}`.
 **Hand it on.** Results can leave as CSV for a spreadsheet, or as Arrow for the next tool.
 
 ```sh
-aq --csv 'group_by(.pickup_zone) | {pickup_zone, trips: count, avg_fare: (mean(.fare_amount) * 100 | round) / 100} | sort_by(.trips; desc)' trips.arrow > zones.csv
+aq -o csv 'group_by(.pickup_zone) | {pickup_zone, trips: count, avg_fare: (mean(.fare_amount) * 100 | round) / 100} | sort_by(.trips; desc)' trips.arrow > zones.csv
 head -4 zones.csv
 
-aq --arrow 'select(.pickup_zone == "JFK Airport")' trips.arrow > jfk.arrows
+aq -o arrow 'select(.pickup_zone == "JFK Airport")' trips.arrow > jfk.arrows
 ls -lh jfk.arrows
 time aq length jfk.arrows                   # 145240
+aq -o arrow-file 'sort_by(.total_amount; desc) | head(1000)' jfk.arrows > jfk-top.arrow
+aq -t 'head(3) | {pickup_at, dropoff_zone, total_amount}' jfk-top.arrow
 
-aq --arrow 'select(.pickup_zone == "JFK Airport")' trips.arrow | aq -t '{trips: count, avg_total: (mean(.total_amount) * 100 | round) / 100, avg_miles: (mean(.trip_distance) * 10 | round) / 10}'
+aq -o arrow 'select(.pickup_zone == "JFK Airport")' trips.arrow | aq -t '{trips: count, avg_total: (mean(.total_amount) * 100 | round) / 100, avg_miles: (mean(.trip_distance) * 10 | round) / 10}'
 ```
 
 Expected: `zones.csv` has 260 lines, starting `JFK Airport,145240,59.4`. `jfk.arrows` is 23 MB and
 keeps the column types (the zones are still dictionary-encoded), so reading it takes about
-0.06 s. The pipe prints 145,240 trips, $76.58 on average, 15.5 miles.
+0.06 s. `jfk-top.arrow` is an IPC file written from that stream; its top row is a $940.93 ride
+out of NYC. The pipe prints 145,240 trips, $76.58 on average, 15.5 miles.
 
 **Streams on stdin.** The stream format is what pipes, sockets and Arrow Flight carry, so aq
 reads it from stdin like any Unix filter:
@@ -186,9 +189,9 @@ cat trips.arrows | aq length                # 2964624
   IPC stream format as the `.arrows` file, so a client that writes the record batches it
   receives to stdout (a few lines of pyarrow) pipes straight into aq. aq has no network client
   of its own.
-- **Can I get results back out?** `--csv` and `--tsv` for spreadsheets and other tools, and
-  `--arrow` for an Arrow IPC stream that pyarrow, Polars or another aq can read, with the column
-  types kept.
+- **Can I get results back out?** `-o csv` and `-o tsv` for spreadsheets and other tools, and
+  `-o arrow` (stream) or `-o arrow-file` for Arrow that pyarrow, Polars or another aq can read,
+  with column types and metadata kept.
 - **Does it handle dictionaries, nested data and timestamps?** Yes. Dictionary columns are
   decoded automatically. `.a.b` reaches into structs and `.tags[0]` into lists. Temporal types
   print as ISO 8601, compare with strings, and have `hour`, `weekday`, `strftime` and so on.
@@ -196,7 +199,7 @@ cat trips.arrows | aq length                # 2964624
 ## 3. Afterwards
 
 ```sh
-rm -f ~/aq/demo/data/{zones.csv,jfk.arrows}   # what the demo wrote (also between rehearsals)
+rm -f ~/aq/demo/data/{zones.csv,jfk.arrows,jfk-top.arrow}   # what the demo wrote (also between rehearsals)
 # optional: everything the demo downloaded or built
 docker rmi aq-demo-py; rm -rf ~/aq/demo/data
 ```

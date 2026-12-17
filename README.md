@@ -11,8 +11,8 @@ aq -r '.name | ascii_upcase' people.arrows        # raw strings, one per line
 aq 'group_by(.country) | {country, n: count, avg_age: mean(.age)}' people.arrow
 cat people.arrows | aq length                     # read from stdin
 aq -r '"\(.name) (\(.age))"' people.arrow           # string interpolation
-aq --csv 'select(.age > 30) | {name, age}' people.arrow > people.csv
-aq --arrow 'select(.country == "IE")' people.arrow | aq length   # Arrow out, Arrow in
+aq -o csv 'select(.age > 30) | {name, age}' people.arrow > people.csv
+aq -o arrow 'select(.country == "IE")' people.arrow | aq -o arrow 'sort_by(.age)' | aq -t .   # chains
 aq --schema people.arrow                          # column names / types
 ```
 
@@ -34,13 +34,16 @@ aq [OPTIONS] [FILTER] [FILE...]
 |---|---|
 | `-c`, `--compact` | one JSON value per line |
 | `-r`, `--raw-output` | print strings without quotes |
-| `-t`, `--table` | pretty ASCII table |
+| `-o`, `--output FORMAT` | `json` (default), `table`, `csv`, `tsv`, `arrow` (IPC stream) or `arrow-file` (IPC file) |
+| `-t`, `--table` | same as `-o table` |
 | `-s`, `--slurp` | print all results as one JSON array |
-| `--csv`, `--tsv` | CSV or TSV with a header row; nulls are empty, nested values are JSON (TSV escapes as jq's `@tsv`) |
-| `--arrow` | write the result as an Arrow IPC stream, keeping column types; a column becomes a one-column table (refuses to write to a terminal) |
 | `-C`, `--color-output` / `-M`, `--monochrome-output` | colour JSON output, or don't (default: colour on a terminal unless `NO_COLOR` is set) |
 | `--schema` | same as the `schema` filter |
 
+- `-c`, `-r` and `-s` only apply to JSON output.
+- `-o csv` / `-o tsv` write a header row; nulls are empty and nested values are JSON (TSV escapes as jq's `@tsv`).
+- `-o arrow` / `-o arrow-file` keep everything Arrow knows about the result: column types, nullability, field metadata and schema metadata, so `aq -o arrow … | aq …` chains lose nothing. Table operations (`select`, `sort_by`, `head`, ...) keep all of it; an object like `{name, n: .score}` keeps the field metadata of the columns it copies, and computed columns start without any. A bare column (`.name`) becomes a one-column table. Arrow output refuses to write to a terminal.
+- With several input files, schema metadata comes from the first one.
 - The filter defaults to `.`. If the only argument names an existing file, `aq` treats it as the input (`aq data.arrow` is the same as `aq . data.arrow`).
 - With no files, or with `-`, `aq` reads stdin. The format (file or stream) is detected automatically.
 - If you pass several files, `aq` joins them into one table. They must all have the same schema.

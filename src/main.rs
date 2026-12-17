@@ -33,8 +33,8 @@ const EXIT_RUNTIME: u8 = 5;
         aq 'group_by(.country) | {country, n: count, avg_age: mean(.age)}' people.arrow\n  \
         cat people.arrows | aq length\n  \
         aq -r '\"\\(.name) is \\(.age)\"' people.arrow\n  \
-        aq --csv 'select(.age > 30) | {name, age}' people.arrow > people.csv\n  \
-        aq --arrow 'select(.country == \"IE\")' people.arrow | aq length"
+        aq -o csv 'select(.age > 30) | {name, age}' people.arrow > people.csv\n  \
+        aq -o arrow 'select(.country == \"IE\")' people.arrow | aq -o arrow 'sort_by(.age)' | aq -t ."
 )]
 struct Cli {
     /// Filter to apply (default: `.`)
@@ -51,25 +51,17 @@ struct Cli {
     #[arg(short, long)]
     raw_output: bool,
 
-    /// Pretty-print results as a table
-    #[arg(short, long, conflicts_with_all = ["compact", "slurp"])]
+    /// Pretty-print results as a table (same as `-o table`)
+    #[arg(short, long, conflicts_with = "output")]
     table: bool,
+
+    /// Output format
+    #[arg(short, long, value_enum, value_name = "FORMAT", default_value_t = Format::Json)]
+    output: Format,
 
     /// Emit all results as a single JSON array
     #[arg(short, long)]
     slurp: bool,
-
-    /// Write the result as CSV, with a header row
-    #[arg(long, conflicts_with_all = ["table", "compact", "slurp", "raw_output", "tsv"])]
-    csv: bool,
-
-    /// Write the result as TSV, with a header row
-    #[arg(long, conflicts_with_all = ["table", "compact", "slurp", "raw_output"])]
-    tsv: bool,
-
-    /// Write the result as an Arrow IPC stream (for aq, pyarrow, Polars, ...)
-    #[arg(long, conflicts_with_all = ["table", "compact", "slurp", "raw_output", "csv", "tsv"])]
-    arrow: bool,
 
     /// Colour JSON output (the default when stdout is a terminal and NO_COLOR is unset)
     #[arg(short = 'C', long, overrides_with = "monochrome_output")]
@@ -86,7 +78,26 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if cli.arrow && std::io::stdout().is_terminal() {
+    let format = if cli.table { Format::Table } else { cli.output };
+    if format != Format::Json {
+        let json_only: Vec<&str> = [
+            (cli.compact, "-c"),
+            (cli.slurp, "-s"),
+            (cli.raw_output, "-r"),
+        ]
+        .into_iter()
+        .filter_map(|(on, flag)| on.then_some(flag))
+        .collect();
+        if !json_only.is_empty() {
+            eprintln!(
+                "aq: {} only apply to JSON output, not to {}",
+                json_only.join(", "),
+                format.name()
+            );
+            return ExitCode::from(EXIT_USAGE);
+        }
+    }
+    if matches!(format, Format::Arrow | Format::ArrowFile) && std::io::stdout().is_terminal() {
         eprintln!(
             "aq: refusing to write binary Arrow data to a terminal; redirect it to a file or pipe it"
         );
@@ -126,17 +137,7 @@ fn main() -> ExitCode {
         std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
     };
     let opts = OutputOptions {
-        format: if cli.table {
-            Format::Table
-        } else if cli.csv {
-            Format::Csv
-        } else if cli.tsv {
-            Format::Tsv
-        } else if cli.arrow {
-            Format::Arrow
-        } else {
-            Format::Json
-        },
+        format,
         compact: cli.compact,
         raw: cli.raw_output,
         slurp: cli.slurp,

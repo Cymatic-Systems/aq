@@ -6,6 +6,7 @@
 //! format) in DIR (default: current directory).
 
 #[path = "../tests/common/sample.rs"]
+#[allow(dead_code)]
 mod sample;
 
 use std::path::PathBuf;

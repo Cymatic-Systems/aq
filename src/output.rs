@@ -9,7 +9,7 @@ use arrow::array::{
 };
 use arrow::compute::{cast, take};
 use arrow::datatypes::*;
-use arrow::ipc::writer::StreamWriter;
+use arrow::ipc::writer::{FileWriter, StreamWriter};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow::util::pretty::pretty_format_batches;
 use serde::Serialize;
@@ -19,19 +19,32 @@ use serde_json::{Map, Value as J};
 use crate::color::ColorFormatter;
 use crate::eval::Value;
 
-/// What to write.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What to write (`-o FORMAT`; the doc comments are the `--help` text).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
+    /// JSON, one value per result (default)
     #[default]
     Json,
-    /// Pretty ASCII table.
+    /// Pretty ASCII table
     Table,
-    /// Comma-separated values with a header row.
+    /// Comma-separated values with a header row
     Csv,
-    /// Tab-separated values with a header row (escaped as jq's `@tsv`).
+    /// Tab-separated values with a header row (escaped as jq's @tsv)
     Tsv,
-    /// An Arrow IPC stream.
+    /// Arrow IPC stream, keeping types and metadata: pipe it into aq, pyarrow, Polars, ...
     Arrow,
+    /// Arrow IPC file (Feather v2), keeping types and metadata
+    ArrowFile,
+}
+
+impl Format {
+    /// The name used with `-o`.
+    pub fn name(self) -> String {
+        use clap::ValueEnum;
+        self.to_possible_value()
+            .map(|v| v.get_name().to_string())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -54,11 +67,12 @@ pub fn write_value(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result
     match opts.format {
         Format::Table => return write_table(v, opts, w),
         Format::Csv | Format::Tsv => return write_delimited(v, opts.format == Format::Tsv, w),
-        Format::Arrow => return write_arrow(v, w),
+        Format::Arrow => return write_arrow(v, w, false),
+        Format::ArrowFile => return write_arrow(v, w, true),
         Format::Json => {}
     }
     match v {
-        Value::Table(rows) | Value::Column { array: rows, .. } => {
+        Value::Table { rows, .. } | Value::Column { array: rows, .. } => {
             if opts.slurp {
                 write_json(&J::Array(to_json(rows)?), opts, w)
             } else {
@@ -130,7 +144,7 @@ fn write_delimited(v: &Value, tsv: bool, w: &mut impl Write) -> Result<()> {
         Ok(())
     };
     match v {
-        Value::Table(rows) => {
+        Value::Table { rows, .. } => {
             let st = rows.as_struct();
             line(w, &mut st.fields().iter().map(|f| f.name().clone()))?;
             for start in (0..rows.len()).step_by(CHUNK) {
@@ -202,10 +216,11 @@ fn escape_field(f: &str, tsv: bool) -> std::borrow::Cow<'_, str> {
 }
 
 /// A table or column as a record batch (a column becomes one field named by
-/// its label).
+/// its label). A table keeps its fields (types, nullability, field metadata)
+/// and its schema metadata.
 fn to_batch(v: &Value) -> Result<RecordBatch> {
     let (fields, columns, n) = match v {
-        Value::Table(rows) => {
+        Value::Table { rows, .. } => {
             let st = rows.as_struct();
             (st.fields().clone(), st.columns().to_vec(), st.len())
         }
@@ -218,7 +233,7 @@ fn to_batch(v: &Value) -> Result<RecordBatch> {
     };
     let opts = RecordBatchOptions::new().with_row_count(Some(n));
     Ok(RecordBatch::try_new_with_options(
-        Arc::new(Schema::new(fields)),
+        Arc::new(Schema::new(fields).with_metadata(v.meta())),
         columns,
         &opts,
     )?)
@@ -227,11 +242,11 @@ fn to_batch(v: &Value) -> Result<RecordBatch> {
 /// Rows per record batch in Arrow output.
 const ARROW_BATCH: usize = 64 * 1024;
 
-/// An Arrow IPC stream, keeping the columns' types (dictionaries,
-/// timestamps, nested values) as they are.
-fn write_arrow(v: &Value, w: &mut impl Write) -> Result<()> {
+/// Arrow IPC (stream or file format), keeping the columns' types
+/// (dictionaries, timestamps, nested values) and metadata as they are.
+fn write_arrow(v: &Value, w: &mut impl Write, file: bool) -> Result<()> {
     let batch = match v {
-        Value::Table(_) | Value::Column { .. } => to_batch(v)?,
+        Value::Table { .. } | Value::Column { .. } => to_batch(v)?,
         Value::Grouped { .. } => anyhow::bail!(
             "Arrow output needs a table: after group_by, use an object like {{k, n: count}} or map(...)"
         ),
@@ -239,17 +254,28 @@ fn write_arrow(v: &Value, w: &mut impl Write) -> Result<()> {
             anyhow::bail!("Arrow output needs a table or a column, not a single JSON value")
         }
     };
-    let mut out = StreamWriter::try_new(w, &batch.schema())?;
-    for start in (0..batch.num_rows()).step_by(ARROW_BATCH) {
-        out.write(&batch.slice(start, ARROW_BATCH.min(batch.num_rows() - start)))?;
+    let slices = (0..batch.num_rows())
+        .step_by(ARROW_BATCH)
+        .map(|start| batch.slice(start, ARROW_BATCH.min(batch.num_rows() - start)));
+    if file {
+        let mut out = FileWriter::try_new(w, &batch.schema())?;
+        for b in slices {
+            out.write(&b)?;
+        }
+        out.finish()?;
+    } else {
+        let mut out = StreamWriter::try_new(w, &batch.schema())?;
+        for b in slices {
+            out.write(&b)?;
+        }
+        out.finish()?;
     }
-    out.finish()?;
     Ok(())
 }
 
 fn write_table(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result<()> {
     match v {
-        Value::Table(_) | Value::Column { .. } => {
+        Value::Table { .. } | Value::Column { .. } => {
             writeln!(w, "{}", pretty_format_batches(&[to_batch(v)?])?)?;
         }
         Value::Grouped { rows, groups } => {
@@ -258,23 +284,13 @@ fn write_table(v: &Value, opts: OutputOptions, w: &mut impl Write) -> Result<()>
                     writeln!(w)?;
                 }
                 let r = rows.rows().expect("table or column");
-                let part = rows_with(rows, take(r.as_ref(), g, None)?);
+                let part = rows.with_rows(take(r.as_ref(), g, None)?);
                 write_table(&part, opts, w)?;
             }
         }
         Value::Json(j) => write_json(j, opts, w)?,
     }
     Ok(())
-}
-
-fn rows_with(v: &Value, rows: ArrayRef) -> Value {
-    match v {
-        Value::Column { name, .. } => Value::Column {
-            array: rows,
-            name: name.clone(),
-        },
-        _ => Value::Table(rows),
-    }
 }
 
 fn float_json(f: f64) -> J {

@@ -301,7 +301,7 @@ fn csv_and_tsv_output() {
     let f = fixture();
     let q = "select(.id == 1 or .id == 3) | {id, name, score, tags, address, last_login}";
     assert_eq!(
-        stdout_of(&["--csv", q], &f.file),
+        stdout_of(&["-o", "csv", q], &f.file),
         concat!(
             "id,name,score,tags,address,last_login\n",
             r#"1,Alice,88.5,"[""admin"",""dev""]","{""city"":""Dublin"",""zip"":""D02""}",2024-05-29T16:26:40Z"#,
@@ -311,7 +311,7 @@ fn csv_and_tsv_output() {
         )
     );
     assert_eq!(
-        stdout_of(&["--tsv", q], &f.file),
+        stdout_of(&["-o", "tsv", q], &f.file),
         concat!(
             "id\tname\tscore\ttags\taddress\tlast_login\n",
             "1\tAlice\t88.5\t[\"admin\",\"dev\"]\t{\"city\":\"Dublin\",\"zip\":\"D02\"}\t2024-05-29T16:26:40Z\n",
@@ -320,22 +320,28 @@ fn csv_and_tsv_output() {
     );
     // a column gets its label as the header; quoting and escaping
     assert_eq!(
-        stdout_of(&["--csv", r#".name | head(1) | "a,\"\(.)\"\nb""#], &f.file),
+        stdout_of(
+            &["-o", "csv", r#".name | head(1) | "a,\"\(.)\"\nb""#],
+            &f.file
+        ),
         "value\n\"a,\"\"Alice\"\"\nb\"\n"
     );
     assert_eq!(
-        stdout_of(&["--tsv", r#".name | head(1) | "a\t\(.)\\b\nc""#], &f.file),
+        stdout_of(
+            &["-o", "tsv", r#".name | head(1) | "a\t\(.)\\b\nc""#],
+            &f.file
+        ),
         "value\na\\tAlice\\\\b\\nc\n"
     );
     // after group_by, an object per group works; the groups themselves don't
     assert_eq!(
         stdout_of(
-            &["--csv", "group_by(.country) | {country, n: count}"],
+            &["-o", "csv", "group_by(.country) | {country, n: count}"],
             &f.file
         ),
         "country,n\nFR,1\nIE,3\nUS,2\n"
     );
-    aq().args(["--csv", "group_by(.country)"])
+    aq().args(["-o", "csv", "group_by(.country)"])
         .arg(&f.file)
         .assert()
         .code(5)
@@ -358,7 +364,7 @@ fn arrow_output_round_trips() {
         (".name", 6, "{name}"),
     ] {
         let bytes = aq()
-            .args(["--arrow", filter])
+            .args(["-o", "arrow", filter])
             .arg(&f.file)
             .output()
             .unwrap();
@@ -377,7 +383,7 @@ fn arrow_output_round_trips() {
         );
     }
     let schema = |p: &PathBuf| stdout_of(&["--schema", "-c"], p);
-    aq().args(["--arrow", "."])
+    aq().args(["-o", "arrow", "."])
         .arg(&f.file)
         .output()
         .map(|o| std::fs::write(&out, o.stdout).unwrap())
@@ -385,7 +391,7 @@ fn arrow_output_round_trips() {
     assert_eq!(schema(&out), schema(&f.file));
     // piped straight into another aq
     let piped = aq()
-        .args(["--arrow", "select(.age > 40)"])
+        .args(["-o", "arrow", "select(.age > 40)"])
         .arg(&f.file)
         .output()
         .unwrap()
@@ -395,7 +401,7 @@ fn arrow_output_round_trips() {
         .assert()
         .success()
         .stdout("{\"n\":2}\n");
-    aq().args(["--arrow", "group_by(.country)"])
+    aq().args(["-o", "arrow", "group_by(.country)"])
         .arg(&f.file)
         .assert()
         .code(5)
