@@ -4,6 +4,8 @@ mod common;
 
 use std::path::PathBuf;
 
+use arrow::ipc::CompressionType;
+use arrow::ipc::writer::IpcWriteOptions;
 use assert_cmd::Command;
 use predicates::prelude::*;
 use tempfile::TempDir;
@@ -74,6 +76,30 @@ fn reads_stdin_in_both_formats() {
             .assert()
             .success()
             .stdout("6\n");
+    }
+}
+
+#[test]
+fn reads_compressed_ipc() {
+    let f = fixture();
+    let expected = stdout_of(&["-c", "."], &f.file);
+    let batch = sample::people();
+    for codec in [CompressionType::LZ4_FRAME, CompressionType::ZSTD] {
+        let opts = || {
+            IpcWriteOptions::default()
+                .try_with_compression(Some(codec))
+                .unwrap()
+        };
+        let file = f._dir.path().join(format!("people-{codec:?}.arrow"));
+        let stream = f._dir.path().join(format!("people-{codec:?}.arrows"));
+        sample::write_file_with(&file, &batch, 4, opts());
+        sample::write_stream_with(&stream, &batch, 4, opts());
+        assert_eq!(stdout_of(&["-c", "."], &file), expected, "{codec:?} file");
+        assert_eq!(
+            stdout_of(&["-c", "."], &stream),
+            expected,
+            "{codec:?} stream"
+        );
     }
 }
 

@@ -1,6 +1,6 @@
 # aq
 
-`aq` is like `jq`, but for [Apache Arrow IPC](https://arrow.apache.org/docs/python/ipc.html) data. It reads files in both the IPC **file** format (`.arrow`, Feather v2) and the IPC **stream** format (`.arrows`). It runs a jq-flavoured filter over the rows and prints the result as JSON or as a table.
+`aq` is like `jq`, but for [Apache Arrow IPC](https://arrow.apache.org/docs/python/ipc.html) data. It reads files in both the IPC **file** format (`.arrow`, Feather v2) and the IPC **stream** format (`.arrows`), uncompressed or LZ4/ZSTD-compressed. It runs a jq-flavoured filter over the rows and prints the result as JSON or as a table.
 
 Filters run **column by column** using Arrow compute kernels. Rows are never converted to JSON objects until output.
 
@@ -18,6 +18,8 @@ To create sample data to play with:
 ```sh
 cargo run --example make_sample -- /tmp/aq-demo
 ```
+
+For a live demo on 3 million real NYC taxi trips written by pyarrow and Polars, see [demo/DEMO.md](demo/DEMO.md).
 
 ## Usage
 
