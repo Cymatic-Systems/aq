@@ -469,3 +469,215 @@ fn schema_metadata_follows_the_table() {
         assert!(meta_of(f).is_empty(), "{f}");
     }
 }
+
+/// The Arrow type of a filter's result (a column, or a table's struct type).
+fn type_of(f: &str) -> DataType {
+    eval(&parse(f).unwrap(), Value::from_batch(people()))
+        .unwrap_or_else(|e| panic!("{f}: {e:#}"))
+        .rows()
+        .unwrap()
+        .data_type()
+        .clone()
+}
+
+#[test]
+fn cast_converts_between_types() {
+    assert_eq!(type_of(r#".age | cast("Int8")"#), DataType::Int8);
+    assert_eq!(type_of(r#".score | cast("Float32")"#), DataType::Float32);
+    assert_eq!(type_of(r#".age | cast("Utf8")"#), DataType::Utf8);
+    assert_eq!(
+        type_of(r#".country | cast("Dictionary(Int32, Utf8)")"#),
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+    );
+    assert_eq!(run(r#".age | cast("Utf8") | head(2)"#), "\"34\"\n\"28\"");
+    // floats are truncated towards zero
+    assert_eq!(run(r#".score | cast("Int32")"#), "1\n2\n3\n4\n0");
+    assert_eq!(run(r#".score | cast("Decimal128(5, 1)") | head(1)"#), "1.5");
+    // strings to numbers, booleans and dates
+    assert_eq!(run(r#""42" | cast("Int16")"#), "42");
+    assert_eq!(run(r#""true" | cast("Boolean")"#), "true");
+    assert_eq!(run(r#""2024-02-29" | cast("Date32") | dayofyear"#), "60");
+    // dates and timestamps
+    assert_eq!(
+        run(r#""2024-02-29" | cast("Date32") | cast("Timestamp(s, \"UTC\")")"#),
+        "\"2024-02-29T00:00:00Z\""
+    );
+    // lists of one type to lists of another
+    assert_eq!(
+        run(r#"{t: (.tags | cast("List(Utf8)")), a: (.age | cast("Float64"))} | head(1)"#),
+        r#"{"t":["a","b"],"a":34.0}"#
+    );
+    // nulls stay null
+    assert_eq!(run(r#".age | cast("Int8") | .[3]"#), "null");
+    // a value already of the type is unchanged
+    assert_eq!(run(r#".name | cast("Utf8") | head(1)"#), "\"alice\"");
+}
+
+#[test]
+fn cast_of_objects_and_arrays_to_strings_gives_json() {
+    assert_eq!(
+        run(r#".tags | cast("Utf8") | head(1)"#),
+        r#""[\"a\",\"b\"]""#
+    );
+    assert_eq!(
+        run(r#".address | cast("LargeUtf8") | head(1)"#),
+        r#""{\"city\":\"Dublin\"}""#
+    );
+}
+
+#[test]
+fn cast_works_inside_expressions() {
+    assert_eq!(
+        run(r#"select((.score | cast("Int64")) >= 3) | .name"#),
+        "\"carol\"\n\"dave\""
+    );
+    assert_eq!(run(r#"sum(.score | cast("Int64"))"#), "10");
+    assert_eq!(
+        run(r#"sort_by(.age | cast("Utf8"); desc) | .name | head(1)"#),
+        "\"carol\""
+    );
+    assert_eq!(
+        run(r#"group_by(.country) | {country, s: sum(.score | cast("Int8"))}"#),
+        "{\"country\":\"FR\",\"s\":4}\n{\"country\":\"IE\",\"s\":4}\n{\"country\":\"US\",\"s\":2}"
+    );
+    assert_eq!(run(r#"(.age | cast("Utf8")) + "y" | head(1)"#), "\"34y\"");
+    assert_eq!(
+        run(r#"map({n: (.age | cast("Int8") * 2)}) | .[0]"#),
+        r#"{"n":68}"#
+    );
+}
+
+#[test]
+fn cast_fails_on_values_it_cannot_convert() {
+    let e = run_err(r#".name | cast("Int32")"#);
+    assert!(e.contains("cannot cast Utf8 to Int32"), "{e}");
+    assert!(e.contains("'alice'"), "{e}");
+    assert!(e.contains("try_cast"), "{e}");
+    let e = run_err(r#"(.age * 10) | cast("Int8")"#);
+    assert!(e.contains("Can't cast value 340 to type Int8"), "{e}");
+    // types Arrow cannot convert between at all
+    let e = run_err(r#".tags | cast("Int32")"#);
+    assert!(e.contains("cannot cast List(Utf8) to Int32"), "{e}");
+    let e = run_err(r#".score | cast("Date32")"#);
+    assert!(e.contains("cannot cast Float64 to Date32"), "{e}");
+}
+
+#[test]
+fn try_cast_gives_null_instead() {
+    assert_eq!(run(r#".name | try_cast("Int32") | .[0]"#), "null");
+    assert_eq!(
+        run(r#"(.age * 10) | try_cast("Int8")"#),
+        "null\nnull\nnull\nnull\nnull"
+    );
+    assert_eq!(
+        run(r#"(.age * 3) | try_cast("Int8")"#),
+        "102\n84\nnull\nnull\n84"
+    );
+    assert_eq!(run(r#""x" | try_cast("Float64")"#), "null");
+}
+
+#[test]
+fn bad_cast_arguments() {
+    for (f, msg) in [
+        (r#".age | cast("Intt")"#, "`cast`: Unsupported type 'Intt'"),
+        (r#".age | cast(8)"#, "takes an Arrow type name as a string"),
+        (
+            r#".age | cast(.name)"#,
+            "takes an Arrow type name as a string",
+        ),
+        (
+            r#".age | try_cast("int")"#,
+            "`try_cast`: Unsupported type 'int'",
+        ),
+        (r#".age | cast"#, "takes 1 argument(s), got 0"),
+        (
+            r#".age | cast("Int8"; "Int16")"#,
+            "takes 1 argument(s), got 2",
+        ),
+        (
+            r#"cast({age: 8})"#,
+            "field `age`: `cast` takes an Arrow type name",
+        ),
+        (
+            r#"cast({nope: "Int8"})"#,
+            "no field named \"nope\" to cast (available: name, age",
+        ),
+        (r#".age | cast({x: "Int8"})"#, "needs objects, got Int64"),
+    ] {
+        let e = run_err(f);
+        assert!(e.contains(msg), "{f}: {e}");
+    }
+}
+
+#[test]
+fn cast_of_named_columns_keeps_the_rest_of_the_table() {
+    let batch = people();
+    let schema = batch
+        .schema()
+        .as_ref()
+        .clone()
+        .with_metadata([("source", "test")]);
+    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    fields[1] = fields[1]
+        .clone()
+        .with_metadata(std::collections::HashMap::from([(
+            "unit".to_string(),
+            "years".to_string(),
+        )]));
+    let schema = arrow::datatypes::Schema::new(fields).with_metadata(schema.metadata().clone());
+    let batch = batch.with_schema(Arc::new(schema)).unwrap();
+
+    let v = eval(
+        &parse(r#"cast({age: "Int8", score: "Utf8"})"#).unwrap(),
+        Value::from_batch(batch),
+    )
+    .unwrap();
+    assert!(v.is_table());
+    assert_eq!(v.meta().get("source").map(String::as_str), Some("test"));
+    let DataType::Struct(fields) = v.rows().unwrap().data_type().clone() else {
+        panic!()
+    };
+    let names: Vec<_> = fields.iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(
+        names,
+        ["name", "age", "country", "score", "tags", "address"]
+    );
+    assert_eq!(fields[1].data_type(), &DataType::Int8);
+    assert_eq!(
+        fields[1].metadata().get("unit").map(String::as_str),
+        Some("years")
+    );
+    assert_eq!(fields[3].data_type(), &DataType::Utf8);
+    assert_eq!(fields[2].data_type(), &DataType::Utf8);
+
+    assert_eq!(
+        run(r#"cast({age: "Utf8"}) | .[0] | {name, age}"#),
+        r#"{"name":"alice","age":"34"}"#
+    );
+    // and on objects (struct values)
+    assert_eq!(
+        run(r#".address | cast({city: "Dictionary(Int8, Utf8)"}) | head(1)"#),
+        r#"{"city":"Dublin"}"#
+    );
+    // try_cast makes the field nullable when it introduces nulls
+    let v = eval(
+        &parse(r#"try_cast({name: "Int8"})"#).unwrap(),
+        Value::from_batch(people()),
+    )
+    .unwrap();
+    let DataType::Struct(fields) = v.rows().unwrap().data_type().clone() else {
+        panic!()
+    };
+    assert!(fields[0].is_nullable());
+}
+
+#[test]
+fn cast_column_keeps_its_name() {
+    for f in [r#".age | cast("Int8")"#, r#".age | try_cast("Utf8")"#] {
+        let v = eval(&parse(f).unwrap(), Value::from_batch(people())).unwrap();
+        let Value::Column { name, .. } = v else {
+            panic!("{f}: not a column")
+        };
+        assert_eq!(name, "age", "{f}");
+    }
+}
