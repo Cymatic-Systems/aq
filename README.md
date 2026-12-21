@@ -101,6 +101,8 @@ The input is a **table**, which behaves like jq's array of row objects. `aq` app
 | `length` | number of rows |
 | `keys` (sorted), `keys_unsorted`, `columns` (schema order) | column names, as a JSON array |
 | `schema` | a table of `name`, `type`, `nullable` |
+| `rename({old: "new", ...})` | rename columns, keeping the others, the column order, types and metadata; the names change all at once, so `rename({a: "b", b: "a"})` swaps them |
+| `rename(f)` | rename every column to `f` applied to its name: `rename(ascii_downcase)`, `rename(gsub(" "; "_"))`, `rename("raw_" + .)` |
 
 **Aggregates:** `count`, `count(f)` (non-null values), `sum(f)`, `min(f)`, `max(f)`, `mean(f)` / `avg(f)`, `count_distinct(f)`, `any(f)`, `all(f)` (jq truthiness; over no rows `any` is false and `all` is true). On a column, the argument can be left out: `.age | max`.
 
@@ -113,12 +115,13 @@ The input is a **table**, which behaves like jq's array of row objects. `aq` app
 - `length` is the number of groups.
 - `select(f)` filters groups.
 - `head`, `first`, `.[n]` and similar pick groups.
+- `rename(...)` and `cast({...})` change the columns and keep the groups.
 
 The jq idiom `group_by(.k) | map({k: .[0].k, n: length})` also works.
 
 **Value functions:** `length` (characters in a string, elements in a list), `ascii_downcase`, `ascii_upcase`, `trim`, `ltrim`, `rtrim`, `ltrimstr(s)`, `rtrimstr(s)`, `startswith(s)`, `endswith(s)`, `contains(s)`, `test(re; flags)`, `sub(re; repl; flags)`, `gsub(re; repl)`, `split(sep)`, `join(sep)`, `tostring` (objects and arrays as JSON), `tonumber`, `floor`, `ceil`, `round`, `abs`, `sqrt`, `type`, `not`, `has(key)` (a field of an object, or an index of an array).
 
-**Types:** `cast(T)` converts a value to the Arrow type `T`, written as `aq --schema` prints it: `.age | cast("Int8")`, `.joined | cast("Utf8")`, `.when | cast("Timestamp(ms, \"UTC\")")`, `.price | cast("Decimal128(10, 2)")`, `.country | cast("Dictionary(Int32, Utf8)")`. It works anywhere a value does: in objects, `select`, `sort_by` and aggregates (`sum(.cents | cast("Int64"))`). A value that can't be converted (`"abc"` to `Int32`, `300` to `Int8`) is an error that names it; `try_cast(T)` gives `null` for it instead. Any conversion Arrow supports works: between numbers (floats are truncated towards zero), strings, booleans, dates, times, timestamps, durations, decimals, dictionaries, and lists of these; objects and arrays cast to a string become their JSON text, as with `tostring`. `cast({age: "Int8", joined: "Utf8"})` converts the named columns of a table (or fields of an object) and keeps the rest, along with their order and metadata. A cast column keeps its name, so `aq -o arrow '.age | cast("Int16")'` writes a column called `age`.
+**Types:** `cast(T)` converts a value to the Arrow type `T`, written as `aq --schema` prints it: `.age | cast("Int8")`, `.joined | cast("Utf8")`, `.when | cast("Timestamp(ms, \"UTC\")")`, `.price | cast("Decimal128(10, 2)")`, `.country | cast("Dictionary(Int32, Utf8)")`. It works anywhere a value does: in objects, `select`, `sort_by` and aggregates (`sum(.cents | cast("Int64"))`). A value that can't be converted (`"abc"` to `Int32`, `300` to `Int8`) is an error that names it; `try_cast(T)` gives `null` for it instead. Any conversion Arrow supports works: between numbers (floats are truncated towards zero), strings, booleans, dates, times, timestamps, durations, decimals, dictionaries, and lists of these; objects and arrays cast to a string become their JSON text, as with `tostring`. `cast({age: "Int8", joined: "Utf8"})` converts the named columns of a table (or fields of an object) and keeps the rest, along with their order and metadata. `rename` works on objects too: `.address | rename({zip: "postcode"})`. A cast or renamed column keeps its name, so `aq -o arrow '.age | cast("Int16")'` writes a column called `age`.
 
 **Dates and times:** `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday` (0 = Sunday), `dayofyear` on date and timestamp columns: `group_by(.pickup_at | hour)`. Time-zone-aware timestamps give the parts in their own zone. `strftime(fmt)` formats dates, timestamps, and numbers as epoch seconds, as in jq: `.joined | strftime("%d %b %Y")`. `todate` (alias `date`) gives ISO 8601 in UTC. Dates count as midnight.
 
