@@ -81,7 +81,7 @@ impl Expr {
             Expr::Field(_, name) => name.clone(),
             Expr::Pipe(a, b) => match b.as_ref() {
                 // A converted column keeps its name.
-                Expr::Call(n, _) if n == "cast" || n == "try_cast" => a.label(),
+                Expr::Call(n, _) if keeps_name(n) => a.label(),
                 Expr::Field(..) | Expr::Call(..) | Expr::Pipe(..) => b.label(),
                 _ => a.label(),
             },
@@ -95,4 +95,10 @@ impl Expr {
             _ => "value".to_string(),
         }
     }
+}
+
+/// Functions that convert their input rather than compute something new
+/// from it: a column they are applied to keeps its name.
+pub fn keeps_name(function: &str) -> bool {
+    matches!(function, "cast" | "try_cast" | "rename")
 }

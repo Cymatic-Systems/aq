@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, Date32Array, Float64Array, Int64Array, ListBuilder, RecordBatch, StringArray,
-    StringBuilder, StructArray, TimestampMillisecondArray, TimestampSecondArray,
+    Array, ArrayRef, AsArray, Date32Array, Float64Array, Int64Array, ListBuilder, RecordBatch,
+    StringArray, StringBuilder, StructArray, TimestampMillisecondArray, TimestampSecondArray,
 };
 use arrow::datatypes::{DataType, Field};
 
@@ -680,4 +680,218 @@ fn cast_column_keeps_its_name() {
         };
         assert_eq!(name, "age", "{f}");
     }
+}
+
+/// Column names of a filter's table result, in order.
+fn names_of(f: &str) -> Vec<String> {
+    let DataType::Struct(fields) = type_of(f) else {
+        panic!("{f}: not a table")
+    };
+    fields.iter().map(|f| f.name().clone()).collect()
+}
+
+#[test]
+fn rename_named_columns() {
+    assert_eq!(
+        names_of(r#"rename({name: "who", score: "points"})"#),
+        ["who", "age", "country", "points", "tags", "address"]
+    );
+    assert_eq!(
+        run(r#"rename({name: "who"}) | .[0] | {who, age}"#),
+        r#"{"who":"alice","age":34}"#
+    );
+    // all at once: a swap works, and so does a chain a -> b, b -> c
+    assert_eq!(
+        run(r#"rename({name: "age", age: "name"}) | .[0] | {name, age}"#),
+        r#"{"name":34,"age":"alice"}"#
+    );
+    assert_eq!(
+        names_of(r#"rename({name: "age", age: "years"})"#),
+        ["age", "years", "country", "score", "tags", "address"]
+    );
+    // renaming to the same name, or with an empty map, changes nothing
+    assert_eq!(
+        names_of(r#"rename({name: "name"})"#),
+        names_of("rename({})")
+    );
+    // names that need quoting
+    assert_eq!(
+        run(r#"rename({"name": "full name"}) | .[0] | ."full name""#),
+        "\"alice\""
+    );
+}
+
+#[test]
+fn rename_with_a_function_of_the_name() {
+    assert_eq!(
+        names_of("rename(ascii_upcase)"),
+        ["NAME", "AGE", "COUNTRY", "SCORE", "TAGS", "ADDRESS"]
+    );
+    assert_eq!(
+        names_of(r#"rename("c_" + .)"#),
+        [
+            "c_name",
+            "c_age",
+            "c_country",
+            "c_score",
+            "c_tags",
+            "c_address"
+        ]
+    );
+    assert_eq!(
+        names_of(r#"rename(if . == "age" then "years" else . end)"#),
+        ["name", "years", "country", "score", "tags", "address"]
+    );
+    assert_eq!(
+        names_of(r#"rename(sub("e"; "E"))"#),
+        ["namE", "agE", "country", "scorE", "tags", "addrEss"]
+    );
+}
+
+#[test]
+fn rename_keeps_values_types_order_and_metadata() {
+    let batch = people();
+    let schema = batch
+        .schema()
+        .as_ref()
+        .clone()
+        .with_metadata([("source", "test")]);
+    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    fields[1] = fields[1]
+        .clone()
+        .with_metadata(std::collections::HashMap::from([(
+            "unit".to_string(),
+            "years".to_string(),
+        )]))
+        .with_nullable(true);
+    fields[2] = fields[2].clone().with_nullable(false);
+    let schema = arrow::datatypes::Schema::new(fields).with_metadata(schema.metadata().clone());
+    let batch = batch.with_schema(Arc::new(schema)).unwrap();
+    let before = Value::from_batch(batch.clone());
+
+    let after = eval(
+        &parse(r#"rename({age: "years", country: "cc"})"#).unwrap(),
+        before.clone(),
+    )
+    .unwrap();
+    assert!(after.is_table());
+    assert_eq!(after.meta(), before.meta());
+    let (DataType::Struct(b), DataType::Struct(a)) = (
+        before.rows().unwrap().data_type().clone(),
+        after.rows().unwrap().data_type().clone(),
+    ) else {
+        panic!()
+    };
+    for (fb, fa) in b.iter().zip(a.iter()) {
+        assert_eq!(fb.data_type(), fa.data_type());
+        assert_eq!(fb.is_nullable(), fa.is_nullable());
+        assert_eq!(fb.metadata(), fa.metadata());
+    }
+    assert_eq!(a[1].name(), "years");
+    assert_eq!(
+        a[1].metadata().get("unit").map(String::as_str),
+        Some("years")
+    );
+    // the values are the same arrays
+    let (bs, as_) = (
+        before.rows().unwrap().as_struct(),
+        after.rows().unwrap().as_struct(),
+    );
+    for (cb, ca) in bs.columns().iter().zip(as_.columns()) {
+        assert_eq!(cb.to_data(), ca.to_data());
+    }
+}
+
+#[test]
+fn rename_inside_pipelines() {
+    assert_eq!(
+        run(r#"rename({country: "cc"}) | select(.cc == "IE") | sort_by(.age; desc) | .name"#),
+        "\"carol\"\n\"alice\""
+    );
+    assert_eq!(
+        run(r#"select(.age > 30) | rename({name: "n"}) | {n}"#),
+        "{\"n\":\"alice\"}\n{\"n\":\"carol\"}"
+    );
+    // on objects (struct columns)
+    assert_eq!(
+        run(r#".address | rename({city: "town"}) | head(1)"#),
+        r#"{"town":"Dublin"}"#
+    );
+    assert_eq!(
+        run(r#"{name, where: (.address | rename({city: "town"}))} | .[0]"#),
+        r#"{"name":"alice","where":{"town":"Dublin"}}"#
+    );
+    // and after group_by, keeping the groups
+    assert_eq!(
+        run(r#"group_by(.country) | rename({country: "cc"}) | {cc, n: count}"#),
+        "{\"cc\":\"FR\",\"n\":1}\n{\"cc\":\"IE\",\"n\":2}\n{\"cc\":\"US\",\"n\":2}"
+    );
+    assert_eq!(
+        run(r#"group_by(.country) | cast({age: "Utf8"}) | {country, a: max(.age)}"#),
+        "{\"country\":\"FR\",\"a\":null}\n{\"country\":\"IE\",\"a\":\"45\"}\n{\"country\":\"US\",\"a\":\"28\"}"
+    );
+}
+
+#[test]
+fn rename_errors() {
+    for (f, msg) in [
+        (
+            r#"rename({nope: "x"})"#,
+            "no field named \"nope\" to rename (available: name, age, country, score, tags, address)",
+        ),
+        (
+            r#"rename({name: "age"})"#,
+            "`rename` would give two fields the name \"age\" (\"name\" and \"age\")",
+        ),
+        (
+            r#"rename({name: "x", age: "x"})"#,
+            "`rename` would give two fields the name \"x\" (\"name\" and \"age\")",
+        ),
+        (
+            r#"rename({name: ""})"#,
+            "cannot give \"name\" an empty name",
+        ),
+        (
+            r#"rename({name: 1})"#,
+            "`rename` takes an object of new names as strings",
+        ),
+        (
+            r#"rename({name: .age})"#,
+            "`rename` takes an object of new names as strings",
+        ),
+        (
+            r#".age | rename({a: "b"})"#,
+            "`rename` needs objects (a table, or a column of objects), got Int64",
+        ),
+        (
+            "rename(length)",
+            "`rename(f)` must give a string for each name, got Int64",
+        ),
+        (r#"rename("x")"#, "would give two fields the name \"x\""),
+        (
+            r#"rename(if . == "age" then null else . end)"#,
+            "got null for \"age\"",
+        ),
+        ("rename", "`rename` takes 1 argument(s), got 0"),
+        (
+            r#"rename({a: "b"}; 1)"#,
+            "`rename` takes 1 argument(s), got 2",
+        ),
+    ] {
+        let e = run_err(f);
+        assert!(e.contains(msg), "{f}: {e}");
+    }
+}
+
+#[test]
+fn renamed_column_keeps_its_name() {
+    let v = eval(
+        &parse(r#".address | rename({city: "town"})"#).unwrap(),
+        Value::from_batch(people()),
+    )
+    .unwrap();
+    let Value::Column { name, .. } = v else {
+        panic!("not a column")
+    };
+    assert_eq!(name, "address");
 }

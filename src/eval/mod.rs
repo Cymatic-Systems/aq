@@ -18,7 +18,7 @@ use arrow::array::{
 use arrow::compute::{concat, filter, take};
 use arrow::datatypes::DataType;
 
-use crate::ast::{Expr, Lit};
+use crate::ast::{Expr, Lit, keeps_name};
 use agg::{contains_agg, eval_agg, eval_rowwise, group_indices, sort_indices};
 use expr::{const_int, const_value, list_explode, truthy};
 
@@ -169,18 +169,10 @@ fn eval_rows(e: &Expr, v: Value, force_agg: bool) -> Result<Value> {
             Ok(v.with_rows(rows.slice(from, to - from)))
         }
         Expr::Call(name, args) if is_table_op(name) => table_op(name, args, v, force_agg),
-        // `cast({col: "Type"})` on a table converts columns in place: the
-        // result is still the table, with its schema metadata.
-        Expr::Call(name, args)
-            if (name == "cast" || name == "try_cast")
-                && is_table
-                && matches!(args.as_slice(), [Expr::Object(_)]) =>
-        {
-            let Expr::Object(spec) = &args[0] else {
-                unreachable!()
-            };
-            let spec = expr::cast_spec(name, spec)?;
-            Ok(v.with_rows(expr::cast_fields(&rows, &spec, name == "cast")?))
+        // `cast({col: "Type"})` and `rename(...)` change a table's columns in
+        // place: the result is still the table, with its schema metadata.
+        Expr::Call(name, args) if is_table && changes_columns(name, args) => {
+            Ok(v.with_rows(eval_rowwise(e, &rows, true)?))
         }
         Expr::Call(name, args) if name == "length" && args.is_empty() && is_table => {
             Ok(scalar_column(rows.len() as i64, "length"))
@@ -189,6 +181,16 @@ fn eval_rows(e: &Expr, v: Value, force_agg: bool) -> Result<Value> {
             bail!("`,` (multiple outputs) is only supported inside sort_by/group_by/unique_by")
         }
         _ => eval_rowwise_value(e, v, force_agg),
+    }
+}
+
+/// Calls that change the columns of a table (the fields of an object) and
+/// keep the rest of it.
+fn changes_columns(name: &str, args: &[Expr]) -> bool {
+    match name {
+        "rename" => true,
+        "cast" | "try_cast" => matches!(args, [Expr::Object(_)]),
+        _ => false,
     }
 }
 
@@ -204,12 +206,10 @@ fn eval_rowwise_value(e: &Expr, v: Value, force_agg: bool) -> Result<Value> {
     };
     match (e, &v) {
         // A converted column keeps its name.
-        (Expr::Call(n, _), Value::Column { name, .. }) if n == "cast" || n == "try_cast" => {
-            Ok(Value::Column {
-                array: out,
-                name: name.clone(),
-            })
-        }
+        (Expr::Call(n, _), Value::Column { name, .. }) if keeps_name(n) => Ok(Value::Column {
+            array: out,
+            name: name.clone(),
+        }),
         _ => Ok(wrap_result(e, out, v.meta())),
     }
 }
@@ -490,6 +490,13 @@ fn eval_grouped(e: &Expr, rows: Value, groups: Vec<UInt32Array>) -> Result<Value
         }
         Expr::Call(name, args) if name == "map" && args.len() == 1 => {
             per_group(&args[0], &groups, group_value)
+        }
+        // Changing columns keeps every row where it was, so the groups stay.
+        Expr::Call(name, args) if rows.is_table() && changes_columns(name, args) => {
+            Ok(Value::Grouped {
+                rows: Box::new(eval_rows(e, rows, false)?),
+                groups,
+            })
         }
         Expr::Call(name, args) if name == "select" && args.len() == 1 => {
             let mut keep = Vec::new();

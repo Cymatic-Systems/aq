@@ -845,6 +845,23 @@ fn call(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<Col> {
                 }
             }
         }
+        "rename" => {
+            arity(name, args, &[1])?;
+            let how = match &args[0] {
+                Expr::Object(spec) => Rename::Map(
+                    spec.iter()
+                        .map(|(k, e)| match const_value(e) {
+                            Ok(Lit::Str(s)) => Ok((k.clone(), s)),
+                            _ => bail!(
+                                "`rename` takes an object of new names as strings, e.g. `rename({{{k}: \"new_name\"}})`"
+                            ),
+                        })
+                        .collect::<Result<_>>()?,
+                ),
+                e => Rename::Each(e),
+            };
+            this().map(|a| rename_fields(a, &how))
+        }
         "desc" | "asc" => bail!("`{name}` can only be used as the second argument of `sort_by`"),
         _ if is_aggregate(name) => bail!(
             "aggregate `{name}` cannot be used here (aggregates are allowed in top-level expressions, objects, select and sort_by)"
@@ -960,6 +977,92 @@ pub fn cast_fields(a: &ArrayRef, spec: &[(String, DataType)], strict: bool) -> R
     Ok(Arc::new(StructArray::try_new(
         Fields::from(new_fields),
         columns,
+        s.nulls().cloned(),
+    )?))
+}
+
+/// How `rename` picks the new names.
+enum Rename<'a> {
+    /// `rename({old: "new", ...})`: the named fields; the others keep theirs.
+    Map(Vec<(String, String)>),
+    /// `rename(f)`: `f` applied to every name.
+    Each(&'a Expr),
+}
+
+/// `rename`: rename the fields of objects (the columns of a table), keeping
+/// their order, values, types, nullability and metadata. The new names are
+/// given all at once, so `rename({a: "b", b: "a"})` swaps two fields.
+fn rename_fields(a: &ArrayRef, how: &Rename) -> Result<ArrayRef> {
+    let a = norm(a)?;
+    let DataType::Struct(fields) = a.data_type() else {
+        bail!(
+            "`rename` needs objects (a table, or a column of objects), got {}",
+            a.data_type()
+        );
+    };
+    let old: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
+    let new: Vec<String> = match how {
+        Rename::Map(spec) => {
+            for (i, (k, _)) in spec.iter().enumerate() {
+                ensure!(
+                    old.contains(&k.as_str()),
+                    "no field named {k:?} to rename (available: {})",
+                    old.join(", ")
+                );
+                ensure!(
+                    !spec[..i].iter().any(|(k2, _)| k2 == k),
+                    "field {k:?} is renamed more than once"
+                );
+            }
+            old.iter()
+                .map(|o| match spec.iter().find(|(k, _)| k == o) {
+                    Some((_, n)) => n.clone(),
+                    None => o.to_string(),
+                })
+                .collect()
+        }
+        Rename::Each(e) => {
+            let names: ArrayRef = Arc::new(StringArray::from(old.clone()));
+            let out = norm(&eval_col(e, &names)?.into_array(names.len())?)?;
+            ensure!(
+                out.data_type() == &DataType::Utf8,
+                "`rename(f)` must give a string for each name, got {}",
+                out.data_type()
+            );
+            out.as_string::<i32>()
+                .iter()
+                .zip(&old)
+                .map(|(n, o)| {
+                    n.map(str::to_string).with_context(|| {
+                        format!("`rename(f)` must give a string for each name, got null for {o:?}")
+                    })
+                })
+                .collect::<Result<_>>()?
+        }
+    };
+    for (i, n) in new.iter().enumerate() {
+        ensure!(
+            !n.is_empty(),
+            "`rename` cannot give {:?} an empty name",
+            old[i]
+        );
+        if let Some(j) = new[..i].iter().position(|m| m == n) {
+            bail!(
+                "`rename` would give two fields the name {n:?} ({:?} and {:?})",
+                old[j],
+                old[i]
+            );
+        }
+    }
+    let renamed: Fields = fields
+        .iter()
+        .zip(&new)
+        .map(|(f, n)| Arc::new(f.as_ref().clone().with_name(n.as_str())))
+        .collect();
+    let s = a.as_struct();
+    Ok(Arc::new(StructArray::try_new(
+        renamed,
+        s.columns().to_vec(),
         s.nulls().cloned(),
     )?))
 }
