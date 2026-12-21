@@ -895,3 +895,312 @@ fn renamed_column_keeps_its_name() {
     };
     assert_eq!(name, "address");
 }
+
+/// `people()` with schema metadata, and field metadata on `name`, `age` and
+/// the nested `address.city`.
+fn people_meta() -> Value {
+    use arrow::datatypes::Schema;
+    use std::collections::HashMap;
+    let meta = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    let batch = people();
+    let mut fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields[0] = fields[0].clone().with_metadata(meta(&[("pii", "true")]));
+    fields[1] = fields[1].clone().with_metadata(meta(&[("unit", "years")]));
+    let address = batch.column(5).as_struct();
+    let city = Field::new("city", DataType::Utf8, false).with_metadata(meta(&[("lang", "en")]));
+    let address = StructArray::new(
+        vec![Arc::new(city)].into(),
+        address.columns().to_vec(),
+        None,
+    );
+    fields[5] = fields[5]
+        .clone()
+        .with_data_type(address.data_type().clone());
+    let mut columns = batch.columns().to_vec();
+    columns[5] = Arc::new(address);
+    let schema = Schema::new(fields).with_metadata(meta(&[("source", "test"), ("version", "1")]));
+    Value::from_batch(RecordBatch::try_new(Arc::new(schema), columns).unwrap())
+}
+
+fn eval_meta(f: &str) -> Result<Value, String> {
+    eval(&parse(f).unwrap(), people_meta()).map_err(|e| format!("{e:#}"))
+}
+
+/// Compact JSON of a filter's result on `people_meta()`.
+fn run_meta(f: &str) -> String {
+    let v = eval_meta(f).unwrap_or_else(|e| panic!("{f}: {e}"));
+    let mut out = Vec::new();
+    write_value(
+        &v,
+        OutputOptions {
+            compact: true,
+            ..Default::default()
+        },
+        &mut out,
+    )
+    .unwrap();
+    String::from_utf8(out).unwrap().trim_end().to_string()
+}
+
+/// The field metadata a column result carries (what `-o arrow` writes).
+fn column_meta(f: &str) -> String {
+    match eval_meta(f).unwrap_or_else(|e| panic!("{f}: {e}")) {
+        Value::Column { field, .. } => field
+            .map(|f| format!("{:?}", f.metadata()))
+            .unwrap_or_else(|| "none".into()),
+        _ => panic!("{f}: not a column"),
+    }
+}
+
+#[test]
+fn metadata_is_shown() {
+    assert_eq!(run_meta("metadata"), r#"{"source":"test","version":"1"}"#);
+    assert_eq!(
+        run_meta("field_metadata"),
+        r#"{"name":{"pii":"true"},"age":{"unit":"years"},"country":{},"score":{},"tags":{},"address":{}}"#
+    );
+    assert_eq!(run_meta(".age | metadata"), r#"{"unit":"years"}"#);
+    assert_eq!(run_meta(".score | metadata"), "{}");
+    assert_eq!(run_meta(".address.city | metadata"), r#"{"lang":"en"}"#);
+    assert_eq!(
+        run_meta(".address | field_metadata"),
+        r#"{"city":{"lang":"en"}}"#
+    );
+    assert_eq!(
+        run_meta(r#"schema | select(.name == "age") | .metadata"#),
+        r#"{"unit":"years"}"#
+    );
+    assert_eq!(run_meta(".score | schema | .metadata"), "{}");
+    // a table without any
+    assert_eq!(run("metadata"), "{}");
+}
+
+#[test]
+fn set_and_clear_table_metadata() {
+    assert_eq!(
+        run_meta(r#"set_metadata({owner: "ops", version: null}) | metadata"#),
+        r#"{"owner":"ops","source":"test"}"#
+    );
+    assert_eq!(
+        run_meta(r#"set_metadata({version: 2, draft: true, ratio: 0.5}) | metadata"#),
+        r#"{"draft":"true","ratio":"0.5","source":"test","version":"2"}"#
+    );
+    assert_eq!(
+        run_meta("set_metadata({}) | metadata"),
+        r#"{"source":"test","version":"1"}"#
+    );
+    assert_eq!(
+        run_meta(r#"set_metadata({nope: null}) | metadata"#),
+        r#"{"source":"test","version":"1"}"#
+    );
+    assert_eq!(run_meta("clear_metadata | metadata"), "{}");
+    // the fields are untouched
+    assert_eq!(
+        run_meta("clear_metadata | .age | metadata"),
+        r#"{"unit":"years"}"#
+    );
+    // and the result is still the same table
+    assert_eq!(
+        run_meta(r#"set_metadata({a: "b"}) | select(.age > 30) | .name"#),
+        "\"alice\"\n\"carol\""
+    );
+}
+
+#[test]
+fn set_and_clear_column_metadata() {
+    assert_eq!(
+        run_meta(r#".age | set_metadata({unit: "months", src: "form"}) | metadata"#),
+        r#"{"src":"form","unit":"months"}"#
+    );
+    assert_eq!(run_meta(".age | clear_metadata | metadata"), "{}");
+    // a computed column starts without any, and can be given some
+    assert_eq!(run_meta(".age * 12 | metadata"), "{}");
+    assert_eq!(
+        run_meta(r#"(.age * 12) | set_metadata({unit: "months"}) | metadata"#),
+        r#"{"unit":"months"}"#
+    );
+    assert_eq!(
+        column_meta(r#".age * 12 | set_metadata({unit: "months"}) | head(2)"#),
+        r#"{"unit": "months"}"#
+    );
+}
+
+#[test]
+fn set_and_clear_field_metadata() {
+    assert_eq!(
+        run_meta(
+            r#"set_field_metadata({age: {unit: null, scale: 1}, score: {unit: "points"}, name: null}) | field_metadata"#
+        ),
+        r#"{"name":{},"age":{"scale":"1"},"country":{},"score":{"unit":"points"},"tags":{},"address":{}}"#
+    );
+    assert_eq!(
+        run_meta("clear_field_metadata | field_metadata"),
+        r#"{"name":{},"age":{},"country":{},"score":{},"tags":{},"address":{}}"#
+    );
+    // schema metadata is untouched
+    assert_eq!(
+        run_meta("clear_field_metadata | metadata"),
+        r#"{"source":"test","version":"1"}"#
+    );
+    // on the fields of a column of objects
+    assert_eq!(
+        run_meta(r#".address | set_field_metadata({city: {lang: "ga"}}) | .city | metadata"#),
+        r#"{"lang":"ga"}"#
+    );
+    // the values are untouched
+    assert_eq!(
+        run_meta(
+            r#"clear_field_metadata | set_field_metadata({age: {a: "b"}}) | .[0] | {name, age}"#
+        ),
+        r#"{"name":"alice","age":34}"#
+    );
+}
+
+#[test]
+fn field_metadata_follows_the_columns_that_read_it() {
+    let years = r#"{"unit": "years"}"#;
+    let en = r#"{"lang": "en"}"#;
+    for f in [
+        ".age",
+        ".age | head(2)",
+        ".age | select(. > 30)",
+        ".age | sort",
+        ".age | reverse",
+        "select(.age > 30) | .age",
+        "sort_by(.age) | .age",
+        r#".age | cast("Int8")"#,
+        r#".age | try_cast("Utf8")"#,
+        ". | .age",
+        "group_by(.country) | .age",
+    ] {
+        assert_eq!(column_meta(f), years, "{f}");
+    }
+    for f in [
+        ".address.city",
+        ".address | .city",
+        "head(1) | .address.city",
+    ] {
+        assert_eq!(column_meta(f), en, "{f}");
+    }
+    for f in [
+        ".age * 2",
+        ".age + 0",
+        "max(.age)",
+        ".age | tostring",
+        ".tags | .[]",
+        "length",
+        r#".age // 0"#,
+    ] {
+        assert!(
+            matches!(column_meta(f).as_str(), "none" | "{}"),
+            "{f}: {}",
+            column_meta(f)
+        );
+    }
+}
+
+#[test]
+fn objects_keep_the_field_metadata_of_what_they_copy() {
+    let v =
+        eval_meta(r#"{age, a: .age, c: .address.city, y: (.age | cast("Int8")), x: (.age * 2)}"#)
+            .unwrap();
+    let DataType::Struct(fields) = v.rows().unwrap().data_type().clone() else {
+        panic!()
+    };
+    let unit = |i: usize| fields[i].metadata().get("unit").cloned();
+    assert_eq!(unit(0).as_deref(), Some("years"));
+    assert_eq!(unit(1).as_deref(), Some("years"));
+    assert_eq!(
+        fields[2].metadata().get("lang").map(String::as_str),
+        Some("en")
+    );
+    assert_eq!(unit(3).as_deref(), Some("years"));
+    assert!(fields[4].metadata().is_empty());
+    // and a group's key
+    let v = eval_meta("group_by(.name) | {name, n: count}").unwrap();
+    let DataType::Struct(fields) = v.rows().unwrap().data_type().clone() else {
+        panic!()
+    };
+    assert_eq!(
+        fields[0].metadata().get("pii").map(String::as_str),
+        Some("true")
+    );
+    assert!(fields[1].metadata().is_empty());
+}
+
+#[test]
+fn metadata_functions_after_group_by() {
+    assert_eq!(
+        run_meta(r#"group_by(.country) | set_metadata({grouped: true}) | {country, n: count}"#),
+        "{\"country\":\"FR\",\"n\":1}\n{\"country\":\"IE\",\"n\":2}\n{\"country\":\"US\",\"n\":2}"
+    );
+    assert_eq!(
+        run_meta(r#"group_by(.country) | set_metadata({g: 1}) | metadata"#),
+        r#"{"g":"1","source":"test","version":"1"}"#
+    );
+    let v =
+        eval_meta(r#"group_by(.country) | set_metadata({g: 1}) | {country, n: count}"#).unwrap();
+    assert_eq!(v.meta().get("g").map(String::as_str), Some("1"));
+    assert_eq!(
+        run_meta(r#"group_by(.country) | set_field_metadata({country: {k: "v"}}) | length"#),
+        "3"
+    );
+}
+
+#[test]
+fn metadata_errors() {
+    for (f, msg) in [
+        (
+            r#"set_metadata("x")"#,
+            "`set_metadata` takes an object of keys and string values",
+        ),
+        (
+            r#"set_metadata({a: .name})"#,
+            "the value of \"a\" must be a literal string, number or boolean, or null",
+        ),
+        (
+            r#"set_metadata({a: {b: "c"}})"#,
+            "the value of \"a\" must be a literal",
+        ),
+        ("set_metadata", "`set_metadata` takes 1 argument(s), got 0"),
+        ("metadata(1)", "`metadata` takes 0 argument(s), got 1"),
+        (
+            r#"set_field_metadata({nope: {a: "b"}})"#,
+            "no column named \"nope\" (available: name, age, country, score, tags, address)",
+        ),
+        (
+            r#"set_field_metadata({name: "x"})"#,
+            "(for column \"name\"; `name: null` removes all its metadata)",
+        ),
+        (r#"set_field_metadata("x")"#, "takes an object of columns"),
+        (
+            ".age | field_metadata",
+            "`field_metadata` needs a table or a column of objects, got a column of type Int64",
+        ),
+        (
+            ".age | clear_field_metadata",
+            "needs a table or a column of objects",
+        ),
+        (
+            "keys | metadata",
+            "`metadata` needs a table or a column, not a JSON value",
+        ),
+        ("select(metadata)", "`metadata` operates on whole tables"),
+        ("{m: metadata}", "`metadata` operates on whole tables"),
+    ] {
+        let e = eval_meta(f)
+            .err()
+            .unwrap_or_else(|| panic!("{f}: no error"));
+        assert!(e.contains(msg), "{f}: {e}");
+    }
+}

@@ -45,7 +45,7 @@ aq [OPTIONS] [FILTER] [FILE...]
 
 - `-c`, `-r` and `-s` only apply to JSON output.
 - `-o csv` / `-o tsv` write a header row; nulls are empty and nested values are JSON (TSV escapes as jq's `@tsv`).
-- `-o arrow` / `-o arrow-file` keep everything Arrow knows about the result: column types, nullability, field metadata and schema metadata, so `aq -o arrow … | aq …` chains lose nothing. Table operations (`select`, `sort_by`, `head`, ...) keep all of it; an object like `{name, n: .score}` keeps the field metadata of the columns it copies, and computed columns start without any. A bare column (`.name`) becomes a one-column table. Arrow output refuses to write to a terminal.
+- `-o arrow` / `-o arrow-file` keep everything Arrow knows about the result: column types, nullability, field metadata and schema metadata, so `aq -o arrow … | aq …` chains lose nothing. Table operations (`select`, `sort_by`, `head`, ...) keep all of it; a column read unchanged or converted keeps its field metadata and nullability, whether alone (`.name`, `.address.city`, `.age | cast("Int8")`) or in an object (`{name, n: .score}`); computed values (`.score * 2`, `max(.score)`) start without any. A bare column becomes a one-column table. See [Metadata](#metadata) for showing and changing it. Arrow output refuses to write to a terminal.
 - With several input files, schema metadata comes from the first one.
 - The filter defaults to `.`. If the only argument names an existing file, `aq` treats it as the input (`aq data.arrow` is the same as `aq . data.arrow`).
 - With no files, or with `-`, `aq` reads stdin. The format (Arrow file, Arrow stream or JSON) is detected automatically for each input.
@@ -100,7 +100,7 @@ The input is a **table**, which behaves like jq's array of row objects. `aq` app
 | `first`, `last`, `first(f)`, `last(f)`, `reverse` | |
 | `length` | number of rows |
 | `keys` (sorted), `keys_unsorted`, `columns` (schema order) | column names, as a JSON array |
-| `schema` | a table of `name`, `type`, `nullable` |
+| `schema` | a table of `name`, `type`, `nullable`, `metadata` (field metadata) |
 | `rename({old: "new", ...})` | rename columns, keeping the others, the column order, types and metadata; the names change all at once, so `rename({a: "b", b: "a"})` swaps them |
 | `rename(f)` | rename every column to `f` applied to its name: `rename(ascii_downcase)`, `rename(gsub(" "; "_"))`, `rename("raw_" + .)` |
 
@@ -124,6 +124,29 @@ The jq idiom `group_by(.k) | map({k: .[0].k, n: length})` also works.
 **Types:** `cast(T)` converts a value to the Arrow type `T`, written as `aq --schema` prints it: `.age | cast("Int8")`, `.joined | cast("Utf8")`, `.when | cast("Timestamp(ms, \"UTC\")")`, `.price | cast("Decimal128(10, 2)")`, `.country | cast("Dictionary(Int32, Utf8)")`. It works anywhere a value does: in objects, `select`, `sort_by` and aggregates (`sum(.cents | cast("Int64"))`). A value that can't be converted (`"abc"` to `Int32`, `300` to `Int8`) is an error that names it; `try_cast(T)` gives `null` for it instead. Any conversion Arrow supports works: between numbers (floats are truncated towards zero), strings, booleans, dates, times, timestamps, durations, decimals, dictionaries, and lists of these; objects and arrays cast to a string become their JSON text, as with `tostring`. `cast({age: "Int8", joined: "Utf8"})` converts the named columns of a table (or fields of an object) and keeps the rest, along with their order and metadata. `rename` works on objects too: `.address | rename({zip: "postcode"})`. A cast or renamed column keeps its name, so `aq -o arrow '.age | cast("Int16")'` writes a column called `age`.
 
 **Dates and times:** `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday` (0 = Sunday), `dayofyear` on date and timestamp columns: `group_by(.pickup_at | hour)`. Time-zone-aware timestamps give the parts in their own zone. `strftime(fmt)` formats dates, timestamps, and numbers as epoch seconds, as in jq: `.joined | strftime("%d %b %Y")`. `todate` (alias `date`) gives ISO 8601 in UTC. Dates count as midnight.
+
+## Metadata
+
+Arrow keeps string key/value metadata on the schema (the whole table) and on each field (column). `aq` shows it, changes it, and keeps it through every operation (see `-o arrow` above).
+
+| | |
+|---|---|
+| `metadata` | a table's schema metadata, or a column's field metadata, as an object: `aq metadata data.arrow`, `aq '.score \| metadata' data.arrow` |
+| `set_metadata({k: "v", old: null})` | add or change keys, and remove the ones set to `null`; on a table or a column (`.score \| set_metadata({unit: "points"})`) |
+| `clear_metadata` | remove all of a table's (or column's) metadata |
+| `field_metadata` | each column's field metadata: `{"score": {"unit": "points"}, ...}` |
+| `set_field_metadata({score: {unit: "points"}, name: null})` | change the field metadata of the named columns: keys set to `null` are removed, and a column set to `null` loses all of it |
+| `clear_field_metadata` | remove the field metadata of every column |
+
+- `schema` (and `--schema`) shows each field's metadata in its `metadata` column.
+- Values are strings: numbers and booleans are stored as their text (`{version: 2}` stores `"2"`).
+- The `*_field_metadata` functions also work on a column of objects, for its fields: `.address | set_field_metadata({city: {lang: "en"}})`.
+- After `group_by`, they apply to the grouped table and keep the groups.
+
+```sh
+aq -o arrow 'set_metadata({source: "sensor-3"}) | set_field_metadata({temp: {unit: "C"}})' raw.arrow > tagged.arrows
+aq -t schema tagged.arrows
+```
 
 ## Semantics
 

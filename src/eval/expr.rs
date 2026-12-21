@@ -23,21 +23,34 @@ use arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Type, Int64Type
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use regex::Regex;
 
-use crate::ast::{BinOp, Expr, Lit};
+use crate::ast::{BinOp, Expr, Lit, keeps_name};
 use crate::eval::agg::is_aggregate;
 use crate::eval::is_table_op;
 
-/// The input field that `e` reads unchanged, when `e` is a plain top-level
-/// column reference (`.name`) and `dot` is a table.
-fn source_field<'a>(e: &Expr, dot: &'a ArrayRef) -> Option<&'a FieldRef> {
-    let Expr::Field(base, name) = e else {
-        return None;
-    };
-    if !matches!(base.as_ref(), Expr::Identity) {
-        return None;
-    }
-    match dot.data_type() {
-        DataType::Struct(fields) => fields.find(name).map(|(_, f)| f),
+/// The input field that `e` reads, when `e` is a path of plain field names
+/// (`.name`, `.address.city`, `.address | .city`), possibly converted by
+/// `cast`, `try_cast` or `rename`. Its metadata (and nullability) carry over
+/// to the result; `dot` is the type of the input.
+pub fn source_field(e: &Expr, dot: &DataType) -> Option<FieldRef> {
+    match e {
+        Expr::Field(base, name) => {
+            let base_type = match base.as_ref() {
+                Expr::Identity => dot.clone(),
+                b => source_field(b, dot)?.data_type().clone(),
+            };
+            match base_type {
+                DataType::Struct(fields) => fields.find(name).map(|(_, f)| f.clone()),
+                _ => None,
+            }
+        }
+        Expr::Pipe(a, b) if matches!(a.as_ref(), Expr::Identity) => source_field(b, dot),
+        Expr::Pipe(a, b) => {
+            let fa = source_field(a, dot)?;
+            match b.as_ref() {
+                Expr::Call(n, _) if keeps_name(n) => Some(fa),
+                b => source_field(b, fa.data_type()),
+            }
+        }
         _ => None,
     }
 }
@@ -174,13 +187,17 @@ pub fn eval_col(e: &Expr, dot: &ArrayRef) -> Result<Col> {
             let schema_fields: Fields = fields
                 .iter()
                 .zip(&arrays)
-                .map(|((k, v), a)| match source_field(v, dot) {
-                    // `{name}` / `{n: .name}`: keep the column's nullability and
-                    // field metadata.
-                    Some(f) if f.data_type() == a.data_type() => {
-                        f.as_ref().clone().with_name(k.as_str())
-                    }
-                    _ => Field::new(k, a.data_type().clone(), true),
+                .map(|((k, v), a)| match source_field(v, dot.data_type()) {
+                    // `{name}`, `{n: .name}`, `{c: .address.city}`,
+                    // `{a: (.age | cast("Int8"))}`: keep the field's metadata
+                    // and nullability.
+                    Some(f) => Field::new(
+                        k,
+                        a.data_type().clone(),
+                        f.is_nullable() || a.null_count() > 0,
+                    )
+                    .with_metadata(f.metadata().clone()),
+                    None => Field::new(k, a.data_type().clone(), true),
                 })
                 .collect();
             let s = StructArray::try_new_with_length(schema_fields, arrays, None, n)?;

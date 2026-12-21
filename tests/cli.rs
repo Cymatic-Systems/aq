@@ -218,7 +218,10 @@ fn schema_flag() {
     let f = fixture();
     let out = stdout_of(&["--schema", "-c"], &f.file);
     let first = out.lines().next().unwrap();
-    assert_eq!(first, r#"{"name":"id","type":"Int32","nullable":false}"#);
+    assert_eq!(
+        first,
+        r#"{"name":"id","type":"Int32","nullable":false,"metadata":{}}"#
+    );
     assert_eq!(out.lines().count(), 9);
     assert!(
         out.contains(r#""type":"Timestamp(ms, \"UTC\")""#) || out.contains("Timestamp("),

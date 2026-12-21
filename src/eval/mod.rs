@@ -8,15 +8,17 @@
 
 pub mod agg;
 pub mod expr;
+mod metadata;
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, StructArray, UInt32Array,
+    Array, ArrayRef, BooleanArray, Int64Array, MapBuilder, RecordBatch, StringArray, StringBuilder,
+    StructArray, UInt32Array,
 };
 use arrow::compute::{concat, filter, take};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, FieldRef};
 
 use crate::ast::{Expr, Lit, keeps_name};
 use agg::{contains_agg, eval_agg, eval_rowwise, group_indices, sort_indices};
@@ -31,8 +33,15 @@ pub type Meta = arrow::datatypes::Metadata;
 pub enum Value {
     /// A table: one row per element of the struct array.
     Table { rows: ArrayRef, meta: Meta },
-    /// A stream of plain values (e.g. the result of `.name`).
-    Column { array: ArrayRef, name: String },
+    /// A stream of plain values (e.g. the result of `.name`). `field` is the
+    /// input field it reads (`.name`, `.address.city`, possibly converted by
+    /// `cast` or `rename`), whose metadata and nullability it keeps; computed
+    /// values have none.
+    Column {
+        array: ArrayRef,
+        name: String,
+        field: Option<FieldRef>,
+    },
     /// The result of `group_by`: `rows` (a Table or Column) split into groups.
     Grouped {
         rows: Box<Value>,
@@ -75,9 +84,10 @@ impl Value {
     /// Same kind of value (Table/Column) with different rows.
     pub fn with_rows(&self, rows: ArrayRef) -> Value {
         match self {
-            Value::Column { name, .. } => Value::Column {
+            Value::Column { name, field, .. } => Value::Column {
                 array: rows,
                 name: name.clone(),
+                field: field.clone(),
             },
             _ => Value::Table {
                 rows,
@@ -111,7 +121,21 @@ const TABLE_OPS: &[&str] = &[
 ];
 
 pub fn is_table_op(name: &str) -> bool {
-    TABLE_OPS.contains(&name)
+    TABLE_OPS.contains(&name) || metadata::is_metadata_op(name)
+}
+
+/// The field of a column in Arrow output: named by its label, with the
+/// metadata (and nullability) of the input field it reads, if any.
+pub fn column_field(name: &str, array: &ArrayRef, source: Option<&FieldRef>) -> Field {
+    match source {
+        Some(f) => Field::new(
+            name,
+            array.data_type().clone(),
+            f.is_nullable() || array.null_count() > 0,
+        )
+        .with_metadata(f.metadata().clone()),
+        None => Field::new(name, array.data_type().clone(), true),
+    }
 }
 
 /// Evaluate a filter against an input value.
@@ -144,7 +168,12 @@ fn eval_rows(e: &Expr, v: Value, force_agg: bool) -> Result<Value> {
                 // A table already is a stream of rows.
                 Ok(v)
             } else {
-                Ok(v.with_rows(list_explode(&rows)?))
+                // The elements are not the list column: no field.
+                Ok(Value::Column {
+                    array: list_explode(&rows)?,
+                    name: e.label(),
+                    field: None,
+                })
             }
         }
         Expr::Index(base, idx) if matches!(base.as_ref(), Expr::Identity) => {
@@ -167,6 +196,9 @@ fn eval_rows(e: &Expr, v: Value, force_agg: bool) -> Result<Value> {
             let from = resolve(from, 0)?;
             let to = resolve(to, n)?.max(from);
             Ok(v.with_rows(rows.slice(from, to - from)))
+        }
+        Expr::Call(name, args) if metadata::is_metadata_op(name) => {
+            metadata::metadata_op(name, args, v)
         }
         Expr::Call(name, args) if is_table_op(name) => table_op(name, args, v, force_agg),
         // `cast({col: "Type"})` and `rename(...)` change a table's columns in
@@ -205,24 +237,34 @@ fn eval_rowwise_value(e: &Expr, v: Value, force_agg: bool) -> Result<Value> {
         eval_rowwise(e, rows, is_table)?
     };
     match (e, &v) {
-        // A converted column keeps its name.
-        (Expr::Call(n, _), Value::Column { name, .. }) if keeps_name(n) => Ok(Value::Column {
-            array: out,
-            name: name.clone(),
-        }),
-        _ => Ok(wrap_result(e, out, v.meta())),
+        // A converted column keeps its name and field.
+        (Expr::Call(n, _), Value::Column { name, field, .. }) if keeps_name(n) => {
+            Ok(Value::Column {
+                array: out,
+                name: name.clone(),
+                field: field.clone(),
+            })
+        }
+        _ => Ok(wrap_result(e, out, &v)),
     }
 }
 
-/// An object expression makes a table (keeping the input's schema
-/// metadata); anything else a column.
-fn wrap_result(e: &Expr, out: ArrayRef, meta: Meta) -> Value {
+/// The result of row-wise `e` on `input`: an object expression makes a table
+/// (keeping the input's schema metadata); anything else a column, which
+/// keeps the field it reads, if any.
+fn wrap_result(e: &Expr, out: ArrayRef, input: &Value) -> Value {
     if matches!(e, Expr::Object(_)) {
-        Value::Table { rows: out, meta }
+        Value::Table {
+            rows: out,
+            meta: input.meta(),
+        }
     } else {
         Value::Column {
             array: out,
             name: e.label(),
+            field: input
+                .rows()
+                .and_then(|r| expr::source_field(e, r.data_type())),
         }
     }
 }
@@ -231,6 +273,7 @@ fn scalar_column(n: i64, name: &str) -> Value {
     Value::Column {
         array: Arc::new(Int64Array::from(vec![n])),
         name: name.to_string(),
+        field: None,
     }
 }
 
@@ -410,16 +453,12 @@ fn table_op(name: &str, args: &[Expr], v: Value, force_agg: bool) -> Result<Valu
         }
         "schema" => {
             arity(name, args, &[0])?;
-            let fields: Vec<_> = match rows.data_type() {
-                DataType::Struct(fields) => fields.iter().cloned().collect(),
-                dt => vec![Arc::new(arrow::datatypes::Field::new(
-                    match &v {
-                        Value::Column { name, .. } => name.clone(),
-                        _ => "value".into(),
-                    },
-                    dt.clone(),
-                    true,
-                ))],
+            let fields: Vec<_> = match (rows.data_type(), &v) {
+                (DataType::Struct(fields), _) => fields.iter().cloned().collect(),
+                (_, Value::Column { name, field, .. }) => {
+                    vec![Arc::new(column_field(name, &rows, field.as_ref()))]
+                }
+                (dt, _) => vec![Arc::new(Field::new("value", dt.clone(), true))],
             };
             let names: StringArray = fields.iter().map(|f| Some(f.name().as_str())).collect();
             let types: StringArray = fields
@@ -427,10 +466,19 @@ fn table_op(name: &str, args: &[Expr], v: Value, force_agg: bool) -> Result<Valu
                 .map(|f| Some(f.data_type().to_string()))
                 .collect();
             let nullable: BooleanArray = fields.iter().map(|f| Some(f.is_nullable())).collect();
+            let mut metadata = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+            for f in &fields {
+                for (k, v) in f.metadata() {
+                    metadata.keys().append_value(k);
+                    metadata.values().append_value(v);
+                }
+                metadata.append(true)?;
+            }
             let batch = RecordBatch::try_from_iter([
                 ("name", Arc::new(names) as ArrayRef),
                 ("type", Arc::new(types) as ArrayRef),
                 ("nullable", Arc::new(nullable) as ArrayRef),
+                ("metadata", Arc::new(metadata.finish()) as ArrayRef),
             ])?;
             Ok(Value::from_batch(batch))
         }
@@ -461,7 +509,7 @@ fn eval_map(f: &Expr, v: Value) -> Result<Value> {
         _ => {
             let rows = v.rows().expect("table or column");
             let out = eval_rowwise(f, rows, v.is_table())?;
-            Ok(wrap_result(f, out, v.meta()))
+            Ok(wrap_result(f, out, &v))
         }
     }
 }
@@ -490,6 +538,17 @@ fn eval_grouped(e: &Expr, rows: Value, groups: Vec<UInt32Array>) -> Result<Value
         }
         Expr::Call(name, args) if name == "map" && args.len() == 1 => {
             per_group(&args[0], &groups, group_value)
+        }
+        // Metadata belongs to the grouped table, and changing it keeps the groups.
+        Expr::Call(name, args) if metadata::is_metadata_op(name) => {
+            let out = metadata::metadata_op(name, args, rows)?;
+            Ok(match out {
+                Value::Json(_) => out,
+                out => Value::Grouped {
+                    rows: Box::new(out),
+                    groups,
+                },
+            })
         }
         // Changing columns keeps every row where it was, so the groups stay.
         Expr::Call(name, args) if rows.is_table() && changes_columns(name, args) => {
@@ -579,11 +638,12 @@ fn per_group(
         kind.get_or_insert(r);
     }
     let Some(kind) = kind else {
-        return Ok(wrap_result(
-            f,
-            Arc::new(arrow::array::NullArray::new(0)),
-            Meta::default(),
-        ));
+        let empty = Value::Column {
+            array: Arc::new(arrow::array::NullArray::new(0)),
+            name: "value".into(),
+            field: None,
+        };
+        return Ok(wrap_result(f, empty.rows().unwrap().clone(), &empty));
     };
     let refs: Vec<&dyn Array> = outs.iter().map(|a| a.as_ref()).collect();
     let all = concat(&refs).context("groups produced results of different types")?;
@@ -613,12 +673,16 @@ fn eval_json(e: &Expr, j: serde_json::Value, force_agg: bool) -> Result<Value> {
                 J::Bool(_) => bail!("boolean has no length"),
             }))
         }
+        Expr::Call(name, _) if metadata::is_metadata_op(name) => {
+            bail!("`{name}` needs a table or a column, not a JSON value")
+        }
         Expr::Iterate(base) if matches!(base.as_ref(), Expr::Identity) => match j {
             J::Array(items) if items.iter().all(|x| x.is_string() || x.is_null()) => {
                 let arr: StringArray = items.iter().map(|x| x.as_str()).collect();
                 Ok(Value::Column {
                     array: Arc::new(arr),
                     name: "value".into(),
+                    field: None,
                 })
             }
             _ => bail!("`.[]` is only supported on arrays of strings here"),
@@ -639,6 +703,7 @@ fn eval_json(e: &Expr, j: serde_json::Value, force_agg: bool) -> Result<Value> {
                 Value::Column {
                     array: arr,
                     name: "value".into(),
+                    field: None,
                 },
                 force_agg,
             )
