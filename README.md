@@ -14,6 +14,7 @@ aq -r '"\(.name) (\(.age))"' people.arrow           # string interpolation
 aq -o csv 'select(.age > 30) | {name, age}' people.arrow > people.csv
 aq -o arrow 'select(.country == "IE")' people.arrow | aq -o arrow 'sort_by(.age)' | aq -t .   # chains
 aq --schema people.arrow                          # column names / types
+aq -t describe people.arrow                       # counts, nulls, min and max of every column
 aq -t 'sort_by(.age)' people.ndjson               # JSON in, types inferred
 aq -o arrow --input-schema 'age: Int32, joined: Date32' . people.json > people.arrows
 ```
@@ -101,6 +102,7 @@ The input is a **table**, which behaves like jq's array of row objects. `aq` app
 | `length` | number of rows |
 | `keys` (sorted), `keys_unsorted`, `columns` (schema order) | column names, as a JSON array |
 | `schema` | a table of `name`, `type`, `nullable`, `metadata` (field metadata) |
+| `describe` | a table with one row per column: `name`, `type`, `count` (non-null values), `nulls`, `min`, `max` |
 | `rename({old: "new", ...})` | rename columns, keeping the others, the column order, types and metadata; the names change all at once, so `rename({a: "b", b: "a"})` swaps them |
 | `rename(f)` | rename every column to `f` applied to its name: `rename(ascii_downcase)`, `rename(gsub(" "; "_"))`, `rename("raw_" + .)` |
 
@@ -124,6 +126,28 @@ The jq idiom `group_by(.k) | map({k: .[0].k, n: length})` also works.
 **Types:** `cast(T)` converts a value to the Arrow type `T`, written as `aq --schema` prints it: `.age | cast("Int8")`, `.joined | cast("Utf8")`, `.when | cast("Timestamp(ms, \"UTC\")")`, `.price | cast("Decimal128(10, 2)")`, `.country | cast("Dictionary(Int32, Utf8)")`. It works anywhere a value does: in objects, `select`, `sort_by` and aggregates (`sum(.cents | cast("Int64"))`). A value that can't be converted (`"abc"` to `Int32`, `300` to `Int8`) is an error that names it; `try_cast(T)` gives `null` for it instead. Any conversion Arrow supports works: between numbers (floats are truncated towards zero), strings, booleans, dates, times, timestamps, durations, decimals, dictionaries, and lists of these; objects and arrays cast to a string become their JSON text, as with `tostring`. `cast({age: "Int8", joined: "Utf8"})` converts the named columns of a table (or fields of an object) and keeps the rest, along with their order and metadata. `rename` works on objects too: `.address | rename({zip: "postcode"})`. A cast or renamed column keeps its name, so `aq -o arrow '.age | cast("Int16")'` writes a column called `age`.
 
 **Dates and times:** `year`, `month`, `day`, `hour`, `minute`, `second`, `weekday` (0 = Sunday), `dayofyear` on date and timestamp columns: `group_by(.pickup_at | hour)`. Time-zone-aware timestamps give the parts in their own zone. `strftime(fmt)` formats dates, timestamps, and numbers as epoch seconds, as in jq: `.joined | strftime("%d %b %Y")`. `todate` (alias `date`) gives ISO 8601 in UTC. Dates count as midnight.
+
+## describe
+
+`describe` summarises every column (or, as `.age | describe`, one column) in a table:
+
+```
+$ aq -t describe people.arrow
++------------+-----------------------------------+-------+-------+---------------------------------+-------------------------------+
+| name       | type                              | count | nulls | min                             | max                           |
++------------+-----------------------------------+-------+-------+---------------------------------+-------------------------------+
+| id         | Int32                             | 6     | 0     | 1                               | 6                             |
+| name       | Utf8                              | 5     | 1     | Alice                           | Eve                           |
+| tags       | List(Utf8)                        | 6     | 0     | []                              | ["sales"]                     |
+| address    | Struct("city": Utf8, "zip": Utf8) | 6     | 0     | {"city":"Austin","zip":"73301"} | {"city":"Lyon","zip":"69001"} |
+| joined     | Date32                            | 6     | 0     | 2019-04-14                      | 2024-03-18                    |
+...
+```
+
+- `min` and `max` work for every type, ordered as `sort_by` orders them: numbers, strings, booleans, dates, times, timestamps, durations, decimals and binary (shown as hex), dictionaries by their values, and lists, structs and maps element by element. `NaN` counts as the largest float.
+- They are text, as `tostring` would give them (nested values as JSON), so that one column can hold every type. A column with no values has null `min` and `max`.
+- The result is an ordinary table: `aq -o csv describe`, `aq 'describe | select(.nulls > 0) | .name'`.
+- `min(f)` and `max(f)` use the same ordering, so they also work on structs and on columns that are all null.
 
 ## Metadata
 

@@ -1303,7 +1303,7 @@ fn interp_text(a: &ArrayRef) -> Result<StringArray> {
         .collect())
 }
 
-fn tostring(a: &ArrayRef) -> Result<ArrayRef> {
+pub fn tostring(a: &ArrayRef) -> Result<ArrayRef> {
     let a = norm(a)?;
     if a.data_type() == &DataType::Utf8 {
         return Ok(a);

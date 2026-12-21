@@ -1204,3 +1204,82 @@ fn metadata_errors() {
         assert!(e.contains(msg), "{f}: {e}");
     }
 }
+
+#[test]
+fn describe_every_column() {
+    assert_eq!(
+        run("describe"),
+        [
+            r#"{"name":"name","type":"Utf8","count":4,"nulls":1,"min":"alice","max":"dave"}"#,
+            r#"{"name":"age","type":"Int64","count":4,"nulls":1,"min":"28","max":"45"}"#,
+            r#"{"name":"country","type":"Utf8","count":5,"nulls":0,"min":"FR","max":"US"}"#,
+            r#"{"name":"score","type":"Float64","count":5,"nulls":0,"min":"0.5","max":"4.0"}"#,
+            r#"{"name":"tags","type":"List(Utf8)","count":5,"nulls":0,"min":"[]","max":"[\"c\"]"}"#,
+            r#"{"name":"address","type":"Struct(\"city\": non-null Utf8)","count":5,"nulls":0,"min":"{\"city\":\"Cork\"}","max":"{\"city\":\"Paris\"}"}"#,
+        ]
+        .join("\n")
+    );
+}
+
+#[test]
+fn describe_a_column_and_a_selection() {
+    assert_eq!(
+        run(".age | describe"),
+        r#"{"name":"age","type":"Int64","count":4,"nulls":1,"min":"28","max":"45"}"#
+    );
+    assert_eq!(
+        run("select(.country == \"US\") | describe | select(.name == \"name\")"),
+        r#"{"name":"name","type":"Utf8","count":1,"nulls":1,"min":"bob","max":"bob"}"#
+    );
+    // no rows: counts are zero and there is no min or max
+    assert_eq!(
+        run("select(.age > 100) | describe | .[0]"),
+        r#"{"name":"name","type":"Utf8","count":0,"nulls":0,"min":null,"max":null}"#
+    );
+    // and it is a table like any other
+    assert_eq!(
+        run("describe | select(.nulls > 0) | .name"),
+        "\"name\"\n\"age\""
+    );
+}
+
+#[test]
+fn min_and_max_order_every_type() {
+    // structs, which Arrow cannot sort, are ordered field by field
+    assert_eq!(
+        run("{a: min(.address), b: max(.address)}"),
+        r#"{"a":{"city":"Cork"},"b":{"city":"Paris"}}"#
+    );
+    // a column with no values
+    assert_eq!(
+        run("select(.age > 100) | {a: min(.age), b: max(.name)}"),
+        r#"{"a":null,"b":null}"#
+    );
+    assert_eq!(run("{a: min(null)}"), r#"{"a":null}"#);
+    // dictionaries by their values in use
+    assert_eq!(
+        run(
+            r#"select(.country != "FR") | {a: min(.country | cast("Dictionary(Int8, Utf8)")), b: max(.country | cast("Dictionary(Int8, Utf8)"))}"#
+        ),
+        r#"{"a":"IE","b":"US"}"#
+    );
+}
+
+#[test]
+fn describe_errors() {
+    for (f, msg) in [
+        ("describe(1)", "`describe` takes 0 argument(s), got 1"),
+        (
+            "keys | describe",
+            "`describe` needs a table or a column, not a JSON array or object",
+        ),
+        (
+            "group_by(.country) | describe",
+            "is not supported after `group_by`",
+        ),
+        ("select(describe)", "operates on whole tables"),
+    ] {
+        let e = run_err(f);
+        assert!(e.contains(msg), "{f}: {e}");
+    }
+}

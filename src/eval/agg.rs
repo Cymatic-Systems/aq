@@ -12,11 +12,12 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, UInt32Array, new_null_array,
+    Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, LargeStringArray,
+    PrimitiveArray, StringArray, UInt32Array, downcast_primitive_array, new_null_array,
 };
 use arrow::compute::kernels::aggregate;
-use arrow::compute::{SortOptions, cast, sort_to_indices, take};
-use arrow::datatypes::{DataType, Float64Type, Int64Type};
+use arrow::compute::{SortOptions, cast, filter, sort_to_indices};
+use arrow::datatypes::{ArrowPrimitiveType, DataType, Float64Type, Int64Type};
 use arrow::row::{RowConverter, SortField};
 
 use crate::ast::Expr;
@@ -219,18 +220,10 @@ fn compute_aggregate(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<ArrayR
             }
             dt => bail!("cannot average values of type {dt}"),
         },
-        "min" | "max" => {
-            let opts = SortOptions {
-                descending: name == "max",
-                nulls_first: false,
-            };
-            let idx = sort_to_indices(col.as_ref(), Some(opts), Some(1))?;
-            if idx.is_empty() || col.is_null(idx.value(0) as usize) {
-                new_null_array(&dt, 1)
-            } else {
-                take(col.as_ref(), &idx, None)?
-            }
-        }
+        "min" | "max" => match extreme(&col, name == "max")? {
+            Some(v) => v,
+            None => new_null_array(&dt, 1),
+        },
         "any" | "all" => {
             // jq truthiness: null and false are false. `all` of nothing is true.
             let t = truthy(&col)?;
@@ -243,6 +236,97 @@ fn compute_aggregate(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<ArrayR
         }
         _ => unreachable!("not an aggregate: {name}"),
     })
+}
+
+/// The smallest (or, with `max`, largest) non-null value of `col`, as a
+/// one-element array of the same type, or `None` if it has no non-null
+/// values. Values are ordered as `sort` orders them. Numbers, temporal values
+/// and strings use Arrow's aggregate kernels, dictionaries look only at the
+/// values in use, and anything else uses a top-1 sort or, for types Arrow
+/// cannot sort (structs), Arrow's row format.
+pub fn extreme(col: &ArrayRef, max: bool) -> Result<Option<ArrayRef>> {
+    if col.data_type() == &DataType::Null || col.logical_null_count() == col.len() {
+        return Ok(None);
+    }
+    let dt = col.data_type();
+    if dt.is_primitive() {
+        let out: ArrayRef = downcast_primitive_array!(
+            col => primitive_extreme(col, max),
+            _ => unreachable!("primitive type {dt}"),
+        );
+        return Ok(Some(out));
+    }
+    match dt {
+        DataType::Utf8 => {
+            let a = col.as_string::<i32>();
+            let v = if max {
+                aggregate::max_string(a)
+            } else {
+                aggregate::min_string(a)
+            };
+            return Ok(Some(Arc::new(StringArray::from(vec![v]))));
+        }
+        DataType::LargeUtf8 => {
+            let a = col.as_string::<i64>();
+            let v = if max {
+                aggregate::max_string(a)
+            } else {
+                aggregate::min_string(a)
+            };
+            return Ok(Some(Arc::new(LargeStringArray::from(vec![v]))));
+        }
+        DataType::Dictionary(..) => {
+            let d = col.as_any_dictionary();
+            let mut used = vec![false; d.values().len()];
+            for (i, k) in d.normalized_keys().into_iter().enumerate() {
+                if d.keys().is_valid(i) {
+                    used[k] = true;
+                }
+            }
+            let used = filter(d.values().as_ref(), &BooleanArray::from(used))?;
+            return match extreme(&used, max)? {
+                Some(v) => Ok(Some(cast(v.as_ref(), dt)?)),
+                None => Ok(None),
+            };
+        }
+        _ => {}
+    }
+    let opts = SortOptions {
+        descending: max,
+        nulls_first: false,
+    };
+    let index = if let Ok(idx) = sort_to_indices(col.as_ref(), Some(opts), Some(1)) {
+        idx.iter()
+            .flatten()
+            .map(|i| i as usize)
+            .find(|&i| !col.is_null(i))
+    } else {
+        let converter = RowConverter::new(vec![SortField::new(dt.clone())])
+            .map_err(|_| anyhow::anyhow!("cannot order values of type {dt}"))?;
+        let rows = converter.convert_columns(std::slice::from_ref(col))?;
+        let mut best: Option<usize> = None;
+        for i in (0..col.len()).filter(|&i| !col.is_null(i)) {
+            let better = match best {
+                None => true,
+                Some(b) if max => rows.row(i) > rows.row(b),
+                Some(b) => rows.row(i) < rows.row(b),
+            };
+            if better {
+                best = Some(i);
+            }
+        }
+        best
+    };
+    Ok(index.map(|i| col.slice(i, 1)))
+}
+
+fn primitive_extreme<T: ArrowPrimitiveType>(a: &PrimitiveArray<T>, max: bool) -> ArrayRef {
+    let v = if max {
+        aggregate::max(a)
+    } else {
+        aggregate::min(a)
+    };
+    Arc::new(PrimitiveArray::<T>::from_iter([v]).with_data_type(a.data_type().clone()))
 }
 
 /// Stable sort order of rows by the given key columns.

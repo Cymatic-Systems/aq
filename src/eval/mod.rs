@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, MapBuilder, RecordBatch, StringArray, StringBuilder,
-    StructArray, UInt32Array,
+    Array, ArrayRef, AsArray, BooleanArray, Int64Array, Int64Builder, MapBuilder, RecordBatch,
+    StringArray, StringBuilder, StructArray, UInt32Array,
 };
 use arrow::compute::{concat, filter, take};
 use arrow::datatypes::{DataType, Field, FieldRef};
@@ -118,6 +118,7 @@ const TABLE_OPS: &[&str] = &[
     "keys_unsorted",
     "columns",
     "schema",
+    "describe",
 ];
 
 pub fn is_table_op(name: &str) -> bool {
@@ -482,8 +483,65 @@ fn table_op(name: &str, args: &[Expr], v: Value, force_agg: bool) -> Result<Valu
             ])?;
             Ok(Value::from_batch(batch))
         }
+        "describe" => {
+            arity(name, args, &[0])?;
+            describe(&v)
+        }
         _ => unreachable!("not a table op: {name}"),
     }
+}
+
+/// `describe`: one row per column (or one for a column), with its type, how
+/// many values it has and how many are null, and its smallest and largest
+/// value as text (as `tostring` gives it; nested values as JSON). Values are
+/// ordered as `sort` orders them; a column whose values cannot be ordered
+/// (maps, unions) has null `min` and `max`.
+fn describe(v: &Value) -> Result<Value> {
+    let rows = v.rows().expect("table or column");
+    let columns: Vec<(String, ArrayRef)> = match (rows.data_type(), v) {
+        (DataType::Struct(fields), Value::Table { .. }) => fields
+            .iter()
+            .zip(rows.as_struct().columns())
+            .map(|(f, c)| (f.name().clone(), c.clone()))
+            .collect(),
+        (_, Value::Column { name, .. }) => vec![(name.clone(), rows.clone())],
+        _ => unreachable!("describe needs a table or column"),
+    };
+    let mut names = StringBuilder::new();
+    let mut types = StringBuilder::new();
+    let mut counts = Int64Builder::new();
+    let mut nulls = Int64Builder::new();
+    let mut mins = StringBuilder::new();
+    let mut maxs = StringBuilder::new();
+    for (name, col) in &columns {
+        let null_count = if col.data_type() == &DataType::Null {
+            col.len()
+        } else {
+            col.logical_null_count()
+        };
+        names.append_value(name);
+        types.append_value(col.data_type().to_string());
+        counts.append_value((col.len() - null_count) as i64);
+        nulls.append_value(null_count as i64);
+        for (max, out) in [(false, &mut mins), (true, &mut maxs)] {
+            match agg::extreme(col, max).ok().flatten() {
+                Some(value) => {
+                    let text = expr::tostring(&value)?;
+                    out.append_option(text.as_string::<i32>().iter().next().flatten());
+                }
+                None => out.append_null(),
+            }
+        }
+    }
+    let batch = RecordBatch::try_from_iter([
+        ("name", Arc::new(names.finish()) as ArrayRef),
+        ("type", Arc::new(types.finish()) as ArrayRef),
+        ("count", Arc::new(counts.finish()) as ArrayRef),
+        ("nulls", Arc::new(nulls.finish()) as ArrayRef),
+        ("min", Arc::new(mins.finish()) as ArrayRef),
+        ("max", Arc::new(maxs.finish()) as ArrayRef),
+    ])?;
+    Ok(Value::from_batch(batch))
 }
 
 fn count_arg(name: &str, e: &Expr) -> Result<usize> {
@@ -696,7 +754,12 @@ fn eval_json(e: &Expr, j: serde_json::Value, force_agg: bool) -> Result<Value> {
                 J::Number(n) if n.is_i64() => Arc::new(Int64Array::from(vec![n.as_i64()])),
                 J::Number(n) => Arc::new(arrow::array::Float64Array::from(vec![n.as_f64()])),
                 J::String(s) => Arc::new(StringArray::from(vec![s.as_str()])),
-                _ => bail!("this operation is not supported on JSON arrays/objects"),
+                _ => match e {
+                    Expr::Call(name, _) if is_table_op(name) => {
+                        bail!("`{name}` needs a table or a column, not a JSON array or object")
+                    }
+                    _ => bail!("this operation is not supported on JSON arrays/objects"),
+                },
             };
             eval_rows(
                 e,
