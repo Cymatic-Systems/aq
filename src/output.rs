@@ -159,7 +159,7 @@ fn write_delimited(v: &Value, tsv: bool, w: &mut impl Write) -> Result<()> {
                 }
             }
         }
-        Value::Column { array, name } => {
+        Value::Column { array, name, .. } => {
             line(w, &mut std::iter::once(name.clone()))?;
             for start in (0..array.len()).step_by(CHUNK) {
                 let len = CHUNK.min(array.len() - start);
@@ -224,8 +224,8 @@ fn to_batch(v: &Value) -> Result<RecordBatch> {
             let st = rows.as_struct();
             (st.fields().clone(), st.columns().to_vec(), st.len())
         }
-        Value::Column { array, name } => (
-            Fields::from(vec![Field::new(name, array.data_type().clone(), true)]),
+        Value::Column { array, name, field } => (
+            Fields::from(vec![crate::eval::column_field(name, array, field.as_ref())]),
             vec![array.clone()],
             array.len(),
         ),

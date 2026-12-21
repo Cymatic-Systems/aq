@@ -432,7 +432,7 @@ fn schema_flag_reads_json_files() {
     let out = run_files(&["-c", "--schema"], &[&f.ints]);
     assert_eq!(
         out,
-        "{\"name\":\"k\",\"type\":\"Utf8\",\"nullable\":true}\n{\"name\":\"n\",\"type\":\"Int64\",\"nullable\":true}\n"
+        "{\"name\":\"k\",\"type\":\"Utf8\",\"nullable\":true,\"metadata\":{}}\n{\"name\":\"n\",\"type\":\"Int64\",\"nullable\":true,\"metadata\":{}}\n"
     );
 }
 
