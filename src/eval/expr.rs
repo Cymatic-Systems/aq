@@ -20,6 +20,7 @@ use arrow::compute::kernels::temporal::{DatePart, date_part};
 use arrow::compute::kernels::{boolean, cmp, concat_elements, filter, numeric, zip};
 use arrow::compute::{CastOptions, cast, cast_with_options, take};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Type, Int64Type, TimeUnit};
+use arrow::error::ArrowError;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use regex::Regex;
 
@@ -159,7 +160,14 @@ pub fn eval_col(e: &Expr, dot: &ArrayRef) -> Result<Col> {
         Expr::Iterate(_) => {
             bail!("`.[]` is only supported at the top level of a pipeline")
         }
-        Expr::Neg(inner) => eval_col(inner, dot)?.map(|a| Ok(numeric::neg(norm(a)?.as_ref())?)),
+        Expr::Neg(inner) => eval_col(inner, dot)?.map(|a| {
+            let a = norm(a)?;
+            numeric::neg(a.as_ref()).map_err(|e| {
+                unsupported(e, || {
+                    format!("cannot negate a value of type {}", a.data_type())
+                })
+            })
+        }),
         Expr::Binary(op, l, r) => {
             let l = eval_col(l, dot)?;
             let r = eval_col(r, dot)?;
@@ -194,7 +202,7 @@ pub fn eval_col(e: &Expr, dot: &ArrayRef) -> Result<Col> {
                     Some(f) => Field::new(
                         k,
                         a.data_type().clone(),
-                        f.is_nullable() || a.null_count() > 0,
+                        f.is_nullable() || a.logical_null_count() > 0,
                     )
                     .with_metadata(f.metadata().clone()),
                     None => Field::new(k, a.data_type().clone(), true),
@@ -491,7 +499,16 @@ fn binary(op: BinOp, l: Col, r: Col) -> Result<Col> {
             let (la, ra) = coerce_pair(l.array(), r.array())?;
             let lc = Col::wrap(l.is_scalar(), la);
             let rc = Col::wrap(r.is_scalar(), ra);
-            let res = compare(op, &lc, &rc)?;
+            let res = compare(op, &lc, &rc).map_err(|e| match e.downcast::<ArrowError>() {
+                Ok(e) => unsupported(e, || {
+                    format!(
+                        "cannot compare values of type {} with `{}`",
+                        lc.array().data_type(),
+                        op_symbol(op)
+                    )
+                }),
+                Err(e) => e,
+            })?;
             Ok(Col::wrap(all_scalar, Arc::new(res)))
         }
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
@@ -579,19 +596,43 @@ fn arith(op: BinOp, l: Col, r: Col, n: usize, all_scalar: bool) -> Result<Col> {
         BinOp::Rem => numeric::rem(ld.as_ref(), rd.as_ref()),
         _ => unreachable!(),
     }
-    .with_context(|| {
-        format!(
-            "cannot apply `{}` to {lt} and {rt}",
-            match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Div => "/",
-                _ => "%",
-            }
-        )
+    .map_err(|e| {
+        let what = format!("cannot apply `{}` to {lt} and {rt}", op_symbol(op));
+        match e {
+            // The kernel's own message repeats the types and the operator.
+            ArrowError::InvalidArgumentError(_) => anyhow!(what),
+            e => anyhow::Error::new(e).context(what),
+        }
     })?;
     Ok(Col::wrap(all_scalar, res))
+}
+
+fn op_symbol(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        BinOp::And => "and",
+        BinOp::Or => "or",
+        BinOp::Alt => "//",
+    }
+}
+
+/// An Arrow kernel refusing a type (as opposed to failing on a value, e.g.
+/// overflow) becomes a plain message naming the operation.
+fn unsupported(e: ArrowError, what: impl FnOnce() -> String) -> anyhow::Error {
+    match e {
+        ArrowError::InvalidArgumentError(_) | ArrowError::NotYetImplemented(_) => anyhow!(what()),
+        e => e.into(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -800,7 +841,13 @@ fn call(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<Col> {
         "sqrt" => {
             arity(name, args, &[0])?;
             this().map(|a| {
-                let f = cast(norm(a)?.as_ref(), &DataType::Float64)?;
+                let a = norm(a)?;
+                let dt = a.data_type();
+                ensure!(
+                    is_number(dt) || dt == &DataType::Null,
+                    "`sqrt` expects a number, got {dt}"
+                );
+                let f = cast(a.as_ref(), &DataType::Float64)?;
                 Ok(Arc::new(
                     f.as_primitive::<Float64Type>()
                         .unary::<_, Float64Type>(f64::sqrt),
@@ -842,11 +889,11 @@ fn call(name: &str, args: &[Expr], dot: &ArrayRef) -> Result<Col> {
         "strftime" => {
             arity(name, args, &[1])?;
             let fmt = const_str(&args[0], "the strftime format")?;
-            this().map(|a| strftime(a, &fmt))
+            this().map(|a| strftime(name, a, &fmt))
         }
         "todate" | "date" => {
             arity(name, args, &[0])?;
-            this().map(|a| strftime(&in_utc(a)?, "%Y-%m-%dT%H:%M:%SZ"))
+            this().map(|a| strftime(name, &in_utc(a)?, "%Y-%m-%dT%H:%M:%SZ"))
         }
         "cast" | "try_cast" => {
             arity(name, args, &[1])?;
@@ -898,7 +945,7 @@ pub fn cast_type(name: &str, e: &Expr) -> Result<DataType> {
             "`{name}` takes an Arrow type name as a string, e.g. `{name}(\"Int32\")`, or an object of them, e.g. `{name}({{age: \"Int32\"}})`"
         ),
     };
-    s.trim().parse().map_err(|e: arrow::error::ArrowError| {
+    s.trim().parse().map_err(|e: ArrowError| {
         let e = e.to_string();
         let e = e.strip_prefix("Parser error: ").unwrap_or(&e).to_string();
         anyhow!("`{name}`: {e}")
@@ -980,7 +1027,7 @@ pub fn cast_fields(a: &ArrayRef, spec: &[(String, DataType)], strict: bool) -> R
                 let child = struct_field(&a, f.name())?;
                 let out = cast_value(&child, t, strict)
                     .with_context(|| format!("field `{}`", f.name()))?;
-                let nullable = f.is_nullable() || out.null_count() > 0;
+                let nullable = f.is_nullable() || out.logical_null_count() > 0;
                 new_fields.push(Arc::new(
                     f.as_ref()
                         .clone()
@@ -1159,7 +1206,7 @@ fn in_utc(a: &ArrayRef) -> Result<ArrayRef> {
 
 /// `strftime(fmt)`: format dates and timestamps; numbers are seconds since
 /// the Unix epoch (UTC), as in jq.
-fn strftime(a: &ArrayRef, fmt: &str) -> Result<ArrayRef> {
+fn strftime(name: &str, a: &ArrayRef, fmt: &str) -> Result<ArrayRef> {
     let a = norm(a)?;
     let a = match a.data_type() {
         DataType::Null => return Ok(new_null_array(&DataType::Utf8, a.len())),
@@ -1171,7 +1218,7 @@ fn strftime(a: &ArrayRef, fmt: &str) -> Result<ArrayRef> {
             )?
         }
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) => as_timestamp(&a)?,
-        dt => bail!("`strftime` expects a date, timestamp or number, got {dt}"),
+        dt => bail!("`{name}` expects a date, timestamp or number, got {dt}"),
     };
     let opts = FormatOptions::default()
         .with_timestamp_format(Some(fmt))

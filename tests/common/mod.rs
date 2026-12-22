@@ -2,3 +2,4 @@
 #![allow(dead_code)]
 
 pub mod sample;
+pub mod types;
