@@ -18,7 +18,7 @@ use arrow::array::{
     StringArray, StringBuilder, StructArray, UInt32Array,
 };
 use arrow::compute::{concat, filter, take};
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 
 use crate::ast::{Expr, Lit, keeps_name};
 use agg::{contains_agg, eval_agg, eval_rowwise, group_indices, sort_indices};
@@ -54,8 +54,32 @@ pub enum Value {
 impl Value {
     pub fn from_batch(batch: RecordBatch) -> Value {
         let meta = batch.schema().metadata().clone();
+        // A column of Arrow's Null type has no validity buffer, so writers
+        // can mark it non-nullable although every value is null. Arrow then
+        // refuses to rebuild a struct with it (`{nul}`, `rename`), so say it
+        // is nullable from the start.
+        let fields: Fields = batch
+            .schema()
+            .fields()
+            .iter()
+            .zip(batch.columns())
+            .map(|(f, c)| {
+                if !f.is_nullable() && c.logical_null_count() > 0 {
+                    Arc::new(f.as_ref().clone().with_nullable(true))
+                } else {
+                    f.clone()
+                }
+            })
+            .collect();
+        let rows = StructArray::try_new_with_length(
+            fields,
+            batch.columns().to_vec(),
+            None,
+            batch.num_rows(),
+        )
+        .expect("the batch's own columns fit its fields");
         Value::Table {
-            rows: Arc::new(StructArray::from(batch)),
+            rows: Arc::new(rows),
             meta,
         }
     }
@@ -132,7 +156,7 @@ pub fn column_field(name: &str, array: &ArrayRef, source: Option<&FieldRef>) -> 
         Some(f) => Field::new(
             name,
             array.data_type().clone(),
-            f.is_nullable() || array.null_count() > 0,
+            f.is_nullable() || array.logical_null_count() > 0,
         )
         .with_metadata(f.metadata().clone()),
         None => Field::new(name, array.data_type().clone(), true),

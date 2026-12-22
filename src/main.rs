@@ -99,8 +99,13 @@ fn main() -> ExitCode {
         .collect();
         if !json_only.is_empty() {
             eprintln!(
-                "aq: {} only apply to JSON output, not to {}",
+                "aq: {} only {} to JSON output, not to {}",
                 json_only.join(", "),
+                if json_only.len() == 1 {
+                    "applies"
+                } else {
+                    "apply"
+                },
                 format.name()
             );
             return ExitCode::from(EXIT_USAGE);
@@ -188,8 +193,12 @@ fn run(
 }
 
 fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::BrokenPipe;
     e.chain().any(|c| {
         c.downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+            .is_some_and(|io| io.kind() == BrokenPipe)
+            // serde_json keeps the io::Error to itself
+            || c.downcast_ref::<serde_json::Error>()
+                .is_some_and(|j| j.io_error_kind() == Some(BrokenPipe))
     })
 }

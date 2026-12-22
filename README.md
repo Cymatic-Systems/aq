@@ -51,7 +51,8 @@ aq [OPTIONS] [FILTER] [FILE...]
 - The filter defaults to `.`. If the only argument names an existing file, `aq` treats it as the input (`aq data.arrow` is the same as `aq . data.arrow`).
 - With no files, or with `-`, `aq` reads stdin. The format (Arrow file, Arrow stream or JSON) is detected automatically for each input.
 - If you pass several files, `aq` joins them into one table. Arrow inputs must all have the same schema.
-- Exit codes: `2` for usage errors, `3` for filter syntax errors, `5` for runtime and I/O errors.
+- Exit codes: `2` for usage errors, `3` for filter syntax errors, `5` for runtime and I/O errors. Errors go to stderr; a failed run writes nothing to stdout, whatever the format. A reader that stops early (`aq . big.arrow | head`) is not an error.
+- A filter that starts with `-` (`-.x`) needs `--` before it: `aq -- '-.x' data.arrow`.
 
 ## JSON input
 

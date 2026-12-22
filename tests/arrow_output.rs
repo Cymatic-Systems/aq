@@ -264,11 +264,11 @@ fn output_flag_usage_errors() {
     for (flags, msg) in [
         (
             &["-c", "-o", "csv"][..],
-            "-c only apply to JSON output, not to csv",
+            "-c only applies to JSON output, not to csv",
         ),
         (
             &["-s", "-o", "arrow"][..],
-            "-s only apply to JSON output, not to arrow",
+            "-s only applies to JSON output, not to arrow",
         ),
         (
             &["-r", "-c", "-o", "tsv"][..],
@@ -276,7 +276,7 @@ fn output_flag_usage_errors() {
         ),
         (
             &["-t", "-c"][..],
-            "-c only apply to JSON output, not to table",
+            "-c only applies to JSON output, not to table",
         ),
     ] {
         aq().args(flags)

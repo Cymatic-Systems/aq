@@ -315,7 +315,7 @@ fn read_one(path: &str) -> Result<Input> {
     if path == "-" {
         let mut buf = Vec::new();
         std::io::stdin().lock().read_to_end(&mut buf)?;
-        if buf.is_empty() {
+        if first_byte(&buf).is_none() {
             bail!("no input on stdin");
         }
         if looks_like_json(&buf) {
@@ -327,6 +327,19 @@ fn read_one(path: &str) -> Result<Input> {
     let mut head = [0u8; 64];
     let n = read_up_to(&mut file, &mut head)?;
     file.seek(SeekFrom::Start(0))?;
+    if first_byte(&head[..n]).is_none() {
+        // Empty, or (rarely) more than 64 bytes of leading whitespace.
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        if first_byte(&buf).is_none() {
+            bail!("the file is empty");
+        }
+        return if looks_like_json(&buf) {
+            read_json(&buf)
+        } else {
+            read_arrow(Cursor::new(buf))
+        };
+    }
     if looks_like_json(&head[..n]) {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
@@ -335,16 +348,20 @@ fn read_one(path: &str) -> Result<Input> {
     read_arrow(file)
 }
 
+/// The first byte that isn't a byte-order mark or whitespace.
+fn first_byte(head: &[u8]) -> Option<u8> {
+    head.strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(head)
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace())
+}
+
 /// JSON input starts (after any whitespace) with `{` or `[`. Neither can
 /// start Arrow data: a file begins with `ARROW1`, a stream with 0xFFFFFFFF
 /// or a message length.
 fn looks_like_json(head: &[u8]) -> bool {
-    let first = head
-        .strip_prefix(b"\xEF\xBB\xBF")
-        .unwrap_or(head)
-        .iter()
-        .find(|b| !b.is_ascii_whitespace());
-    matches!(first, Some(b'{' | b'['))
+    matches!(first_byte(head), Some(b'{' | b'['))
 }
 
 /// Read a sequence of JSON values (NDJSON, or values separated by any
